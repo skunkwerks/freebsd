@@ -569,40 +569,52 @@ lua_socket(lua_State *L)
 }
 
 /*
- * connect(fd, { family = AF_UNIX, path = "/path/to/socket" })
+ * Fill in sun from the sockaddr table at index:
+ * { family = AF_UNIX, path = "/path/to/socket" }
  *
- * Only AF_UNIX stream/dgram sockets are supported
+ * Only AF_UNIX is supported; family may be omitted.
+ */
+static void
+lua_check_sockaddr_un(lua_State *L, int index, struct sockaddr_un *sun)
+{
+	const char *path;
+	size_t pathlen;
+	int family;
+
+	luaL_checktype(L, index, LUA_TTABLE);
+
+	lua_getfield(L, index, "family");
+	family = luaL_optinteger(L, -1, AF_UNIX);
+	lua_pop(L, 1);
+	if (family != AF_UNIX)
+		luaL_argerror(L, index, "only AF_UNIX is supported");
+
+	lua_getfield(L, index, "path");
+	path = lua_tolstring(L, -1, &pathlen);
+	if (path == NULL)
+		luaL_argerror(L, index, "sockaddr table needs a 'path'");
+	if (pathlen >= sizeof(sun->sun_path))
+		luaL_argerror(L, index, "path too long");
+
+	memset(sun, 0, sizeof(*sun));
+	sun->sun_family = AF_UNIX;
+	memcpy(sun->sun_path, path, pathlen);
+	sun->sun_len = SUN_LEN(sun);
+	lua_pop(L, 1);
+}
+
+/*
+ * connect(fd, sockaddr)
  */
 static int
 lua_connect(lua_State *L)
 {
 	struct sockaddr_un sun;
-	const char *path;
-	size_t pathlen;
-	int error, family, fd;
+	int error, fd;
 
 	enforce_max_args(L, 2);
 	fd = luaL_checkinteger(L, 1);
-	luaL_checktype(L, 2, LUA_TTABLE);
-
-	lua_getfield(L, 2, "family");
-	family = luaL_optinteger(L, -1, AF_UNIX);
-	lua_pop(L, 1);
-	if (family != AF_UNIX)
-		return (luaL_argerror(L, 2, "only AF_UNIX is supported"));
-
-	lua_getfield(L, 2, "path");
-	path = lua_tolstring(L, -1, &pathlen);
-	if (path == NULL)
-		return (luaL_argerror(L, 2, "sockaddr table needs a 'path'"));
-	if (pathlen >= sizeof(sun.sun_path))
-		return (luaL_argerror(L, 2, "path too long"));
-
-	memset(&sun, 0, sizeof(sun));
-	sun.sun_family = AF_UNIX;
-	memcpy(sun.sun_path, path, pathlen);
-	sun.sun_len = SUN_LEN(&sun);
-	lua_pop(L, 1);
+	lua_check_sockaddr_un(L, 2, &sun);
 
 	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) == -1) {
 		error = errno;
@@ -613,6 +625,81 @@ lua_connect(lua_State *L)
 	}
 
 	lua_pushinteger(L, 0);
+	return (1);
+}
+
+/*
+ * bind(fd, sockaddr)
+ */
+static int
+lua_bind(lua_State *L)
+{
+	struct sockaddr_un sun;
+	int error, fd;
+
+	enforce_max_args(L, 2);
+	fd = luaL_checkinteger(L, 1);
+	lua_check_sockaddr_un(L, 2, &sun);
+
+	if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) == -1) {
+		error = errno;
+		lua_pushnil(L);
+		lua_pushstring(L, strerror(error));
+		lua_pushinteger(L, error);
+		return (3);
+	}
+
+	lua_pushinteger(L, 0);
+	return (1);
+}
+
+/*
+ * listen(fd[, backlog])
+ */
+static int
+lua_listen(lua_State *L)
+{
+	int backlog, error, fd;
+
+	enforce_max_args(L, 2);
+	fd = luaL_checkinteger(L, 1);
+	backlog = luaL_optinteger(L, 2, SOMAXCONN);
+
+	if (listen(fd, backlog) == -1) {
+		error = errno;
+		lua_pushnil(L);
+		lua_pushstring(L, strerror(error));
+		lua_pushinteger(L, error);
+		return (3);
+	}
+
+	lua_pushinteger(L, 0);
+	return (1);
+}
+
+/*
+ * accept(fd) -> newfd
+ *
+ * The peer address is not returned: AF_UNIX clients are normally unnamed.
+ */
+static int
+lua_accept(lua_State *L)
+{
+	int error, fd, newfd;
+
+	enforce_max_args(L, 1);
+	fd = luaL_checkinteger(L, 1);
+
+	newfd = accept(fd, NULL, NULL);
+	if (newfd == -1) {
+		error = errno;
+		lua_pushnil(L);
+		lua_pushstring(L, strerror(error));
+		lua_pushinteger(L, error);
+		return (3);
+	}
+
+	lua_pushinteger(L, newfd);
 	return (1);
 }
 
@@ -642,6 +729,9 @@ static const struct luaL_Reg sys_statlib[] = {
 static const struct luaL_Reg sys_socketlib[] = {
 	REG_SIMPLE(socket),
 	REG_SIMPLE(connect),
+	REG_SIMPLE(bind),
+	REG_SIMPLE(listen),
+	REG_SIMPLE(accept),
 	{ NULL, NULL },
 };
 
@@ -716,6 +806,7 @@ luaopen_posix_sys_socket(lua_State *L)
 	setkv(AF_UNIX);
 	setkv(SOCK_STREAM);
 	setkv(SOCK_DGRAM);
+	setkv(SOMAXCONN);
 #undef setkv
 
 	return (1);
