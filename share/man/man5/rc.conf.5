@@ -3635,6 +3635,44 @@ Flags to pass to
 when configuring
 .Va dumpdev
 as the system dump device.
+.It Va netdump_enable
+.Pq Vt bool
+If set to
+.Dq Li YES ,
+configure
+.Xr netdump 4
+once the network is up.
+The
+.Pa dumpon
+startup script runs before the network is configured, so
+.Xr netdump 4
+cannot be configured with
+.Va dumpdev
+alone.
+Instead, the
+.Pa netdump
+startup script inserts a netdump configuration at the head of the
+kernel dump device list once networking is available.
+Any device configured via
+.Va dumpdev
+is kept as a fallback.
+.It Va netdump_flags
+.Pq Vt str
+Arguments passed to
+.Xr dumpon 8
+to configure
+.Xr netdump 4 ,
+using the netdump syntax described in
+.Xr dumpon 8 ,
+for example:
+.Bd -literal
+netdump_flags="-Z -s 192.0.2.1 -c 192.0.2.2 igb0"
+.Ed
+.Pp
+At least
+.Fl s ,
+.Fl c
+and the interface must be specified.
 .It Va dumpdir
 .Pq Vt str
 When the system reboots after a crash and a crash dump is found on the
