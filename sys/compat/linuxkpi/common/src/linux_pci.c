@@ -296,6 +296,8 @@ linux_pci_find(device_t dev, const struct pci_device_id **idp)
 	uint16_t device;
 	uint16_t subvendor;
 	uint16_t subdevice;
+	const struct pci_device_id *best;
+	u_int best_score;
 
 	vendor = pci_get_vendor(dev);
 	device = pci_get_device(dev);
@@ -304,15 +306,34 @@ linux_pci_find(device_t dev, const struct pci_device_id **idp)
 
 	LKPI_PCI_LOCK();
 	list_for_each_entry(pdrv, &lkpi_pci_drivers, node) {
+		/*
+		 * Prefer the most specific matching entry.  A driver may carry
+		 * a wildcard entry for a device plus a narrower one for a
+		 * known-bad subsystem (e.g. mlx5's GB10 ConnectX-7 quirk);
+		 * taking the first match would hide the narrower entry.
+		 */
+		best = NULL;
+		best_score = 0;
 		for (id = pdrv->id_table; id->vendor != 0; id++) {
-			if (vendor == id->vendor &&
-			    (PCI_ANY_ID == id->device || device == id->device) &&
-			    (PCI_ANY_ID == id->subvendor || subvendor == id->subvendor) &&
-			    (PCI_ANY_ID == id->subdevice || subdevice == id->subdevice)) {
-				*idp = id;
-				LKPI_PCI_UNLOCK();
-				return (pdrv);
+			u_int score;
+
+			if (vendor != id->vendor ||
+			    (PCI_ANY_ID != id->device && device != id->device) ||
+			    (PCI_ANY_ID != id->subvendor && subvendor != id->subvendor) ||
+			    (PCI_ANY_ID != id->subdevice && subdevice != id->subdevice))
+				continue;
+			score = (PCI_ANY_ID != id->device) +
+			    (PCI_ANY_ID != id->subvendor) +
+			    (PCI_ANY_ID != id->subdevice);
+			if (score > best_score) {
+				best = id;
+				best_score = score;
 			}
+		}
+		if (best != NULL) {
+			*idp = best;
+			LKPI_PCI_UNLOCK();
+			return (pdrv);
 		}
 	}
 	LKPI_PCI_UNLOCK();
@@ -1537,6 +1558,11 @@ lkpi_pci_probe(device_t dev)
 		return (ENXIO);
 	if (device_get_driver(dev) != &pdrv->bsddriver)
 		return (ENXIO);
+
+	/* Let the driver veto the match before we commit to attaching. */
+	if (pdrv->bsd_probe != NULL && pdrv->bsd_probe(dev, id) != 0)
+		return (ENXIO);
+
 	device_set_desc(dev, pdrv->name);
 
 	/* Assume BSS initialized (should never return BUS_PROBE_SPECIFIC). */
