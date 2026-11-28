@@ -3080,15 +3080,16 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 	vm_object_t object;
 	vm_paddr_t pa;
 	vm_page_t m, m_end, m_new, tgt[RECLAIM_BATCH_MAX];
-	int error, itgt, nbatch, ntgt, order, req;
-	bool tgt_dry;
+	vm_paddr_t tgt_hi, tgt_lo;
+	int error, itgt, nbatch, ntgt, order, req, tgt_range;
 
 	KASSERT((req_class & VM_ALLOC_CLASS_MASK) == req_class,
 	    ("req_class is not an allocation class"));
 	SLIST_INIT(&free);
 	error = 0;
 	itgt = ntgt = 0;
-	tgt_dry = false;
+	/* Next target range to refill from: 0, 1, 2, or 3 when all are empty. */
+	tgt_range = trunc_page(high) != ~(vm_paddr_t)PAGE_MASK ? 0 : 1;
 	nbatch = imin(vm_page_reclaim_batch, RECLAIM_BATCH_MAX);
 	m = m_run;
 	m_end = m_run + npages;
@@ -3152,29 +3153,54 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 					 * in the same order of preference.
 					 */
 					if (itgt == ntgt && nbatch > 0 &&
-					    !tgt_dry) {
+					    tgt_range < 3) {
+						/*
+						 * Ranges in the order of
+						 * preference of the fallback
+						 * below: above "high", below
+						 * "m_run", then between the
+						 * end of "m_run" and "high".
+						 * A range that yields nothing
+						 * is not walked again for this
+						 * run.
+						 */
 						itgt = ntgt = 0;
-						if (trunc_page(high) !=
-						    ~(vm_paddr_t)PAGE_MASK)
+						for (; tgt_range < 3;
+						    tgt_range++) {
+							switch (tgt_range) {
+							case 0:
+								tgt_lo =
+								    round_page(
+								    high);
+								tgt_hi =
+								    ~(vm_paddr_t)0;
+								break;
+							case 1:
+								tgt_lo = 0;
+								tgt_hi =
+								    VM_PAGE_TO_PHYS(
+								    m_run);
+								break;
+							default:
+								tgt_lo =
+								    VM_PAGE_TO_PHYS(
+								    m_run) +
+								    ptoa(npages);
+								tgt_hi = high;
+								break;
+							}
 							ntgt =
 							    vm_page_reclaim_targets(
 							    domain, req_class,
-							    round_page(high),
-							    ~(vm_paddr_t)0, tgt,
+							    tgt_lo, tgt_hi, tgt,
 							    imin(nbatch,
 							    m_end - m));
-						if (ntgt == 0)
-							ntgt =
-							    vm_page_reclaim_targets(
-							    domain, req_class,
-							    0,
-							    VM_PAGE_TO_PHYS(m_run),
-							    tgt, imin(nbatch,
-							    m_end - m));
-						counter_u64_add(
-						    reclaim_batch_refill, 1);
-						if (ntgt == 0)
-							tgt_dry = true;
+							counter_u64_add(
+							    reclaim_batch_refill,
+							    1);
+							if (ntgt > 0)
+								break;
+						}
 					}
 					if (itgt < ntgt) {
 						m_new = tgt[itgt++];
