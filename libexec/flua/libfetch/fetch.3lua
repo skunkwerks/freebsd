@@ -3,7 +3,7 @@
 .\"
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\"
-.Dd October 6, 2026
+.Dd October 7, 2026
 .Dt FETCH 3lua
 .Os
 .Sh NAME
@@ -37,7 +37,7 @@ Uploads the content from
 .Fa infile
 to the specified
 .Fa url
-using HTTP PUT.
+using HTTP PUT; the URL must use the http or https scheme.
 An optional
 .Fa headers
 table can be provided; see
@@ -52,7 +52,7 @@ Uploads the content from
 .Fa infile
 to the specified
 .Fa url
-using HTTP POST.
+using HTTP POST; the URL must use the http or https scheme.
 An optional
 .Fa headers
 table can be provided; see
@@ -91,31 +91,26 @@ The optional
 .Fa headers
 argument is a table whose keys are header names and whose values are
 strings or numbers.
-Each entry is sent as a request header.
+Each entry is sent as a request header through
+.Xr fetchReqHTTPHeaders 3 .
+A caller-supplied
 .Dv Accept ,
 .Dv Referer
-and
+or
 .Dv User-Agent
-replace the defaults that
+header replaces the default that
 .Xr fetch 3
-would otherwise send;
-.Dv Content-Type
-is sent together with the body of a PUT or POST request and is ignored
-for GET.
+would otherwise send, while headers that
+.Xr fetch 3
+derives from the request itself, such as
+.Dv Host
+and
+.Dv Content-Length ,
+are rejected.
 Names and values may not contain newlines, and names may not contain
 colons; passing either raises an error.
-.Pp
-The headers are passed to
-.Xr fetch 3
-through the
-.Ev HTTP_ACCEPT ,
-.Ev HTTP_REFERER
-and
-.Ev HTTP_USER_AGENT
-environment variables for the duration of the request, after which their
-previous values are restored.
-.Pp
-The body of a PUT or POST request is sent up to its first NUL byte.
+Headers are only sent for http and https URLs, and are not repeated
+when the server redirects the request to a different host.
 .Sh RETURN VALUES
 The
 .Fn luaopen_fetch
@@ -192,6 +187,7 @@ true
 .Xr fetch 3 ,
 .Xr fetchGet 3 ,
 .Xr fetchParseURL 3 ,
+.Xr fetchReqHTTPHeaders 3 ,
 .Xr intro 3lua
 .Sh AUTHORS
 The
