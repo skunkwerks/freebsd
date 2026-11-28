@@ -264,6 +264,7 @@ static struct bool_flags pr_flag_allow[NBBY * NBPW] = {
 	{JAIL_PARAM_ALLOW_SETAUDIT, JAIL_PARAM_ALLOW_NOSETAUDIT,
 	 PR_ALLOW_SETAUDIT},
 #endif
+	{JAIL_PARAM_ALLOW_ZPOOL, JAIL_PARAM_ALLOW_NOZPOOL, PR_ALLOW_ZPOOL},
 };
 static unsigned pr_allow_all = PR_ALLOW_ALL_STATIC;
 const size_t pr_flag_allow_size = sizeof(pr_flag_allow);
@@ -4827,6 +4828,17 @@ prison_priv_check(struct ucred *cred, int priv)
 		else
 			return (EPERM);
 
+		/*
+		 * Conditionally allow privileged processes in the jail to
+		 * create and manage ZFS pools.  ZFS limits a jailed caller to
+		 * the pools it created and to disks visible in its devfs.
+		 */
+	case PRIV_ZFS_POOL_CONFIG:
+		if (cred->cr_prison->pr_allow & PR_ALLOW_ZPOOL)
+			return (0);
+		else
+			return (EPERM);
+
 	case PRIV_VMM_CREATE:
 	case PRIV_VMM_DESTROY:
 		/*
@@ -5329,6 +5341,8 @@ SYSCTL_JAIL_PARAM(_allow, routing, CTLTYPE_INT | CTLFLAG_RW,
 SYSCTL_JAIL_PARAM(_allow, setaudit, CTLTYPE_INT | CTLFLAG_RW,
     "B", "Jail may set and get audit session state");
 #endif
+SYSCTL_JAIL_PARAM(_allow, zpool, CTLTYPE_INT | CTLFLAG_RW,
+    "B", "Jail may create and manage its own ZFS pools");
 
 SYSCTL_JAIL_PARAM_SUBNODE(allow, mount, "Jail mount/unmount permission flags");
 SYSCTL_JAIL_PARAM(_allow_mount, , CTLTYPE_INT | CTLFLAG_RW,
