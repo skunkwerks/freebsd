@@ -184,6 +184,23 @@ SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_early,
     CTLFLAG_RD, &reclaim_scan_early,
     "Windowed reclamation scans that stopped before the bottom of the range");
 
+static int vm_page_reclaim_scan_blocks = 1;
+SYSCTL_INT(_vm, OID_AUTO, reclaim_scan_blocks, CTLFLAG_RWTUN,
+    &vm_page_reclaim_scan_blocks, 0,
+    "Windowed contiguous reclamation: when every run is one aligned block, "
+    "test candidate blocks from the top down, giving up on each at its first "
+    "unusable page, instead of scanning each window upwards page by page");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_scan_blocks_tried);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_blocks_tried,
+    CTLFLAG_RD, &reclaim_scan_blocks_tried,
+    "Candidate blocks tested by block-wise reclamation scans");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_scan_blocks_ok);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_blocks_ok,
+    CTLFLAG_RD, &reclaim_scan_blocks_ok,
+    "Candidate blocks found reclaimable by block-wise reclamation scans");
+
 static int vm_page_reclaim_scan_cursor = 1;
 SYSCTL_INT(_vm, OID_AUTO, reclaim_scan_cursor, CTLFLAG_RWTUN,
     &vm_page_reclaim_scan_cursor, 0,
@@ -3493,6 +3510,48 @@ vm_page_scan_contig_topdown(u_long npages, int domain, vm_paddr_t low,
 	total = 0;
 	ws = NULL;
 	early = false;
+
+	/*
+	 * When the alignment is at least the run length and the boundary (if
+	 * any) is too, every run is exactly one aligned block and the blocks
+	 * are disjoint, so they can be tested in any order.  Test them from
+	 * the top down; vm_page_scan_contig() limited to one block stops at
+	 * the block's first unusable page.  This visits far fewer pages than
+	 * scanning each window upwards to find its highest runs.
+	 */
+	if (vm_page_reclaim_scan_blocks != 0 && alignment >= ptoa(npages) &&
+	    (boundary == 0 || boundary >= ptoa(npages))) {
+		vm_paddr_t pa, pa0;
+		vm_page_t m;
+		u_long tried, ok;
+
+		tried = ok = 0;
+		for (i = nsegs - 1; i >= 0 && total < nruns; i--) {
+			if ((u_long)(sb[i][1] - sb[i][0]) < npages)
+				continue;
+			pa0 = VM_PAGE_TO_PHYS(sb[i][0]);
+			pa = rounddown2(pa0 + ptoa(sb[i][1] - sb[i][0] - npages),
+			    alignment);
+			while (pa >= pa0 && total < nruns) {
+				m = sb[i][0] + atop(pa - pa0);
+				tried++;
+				if (vm_page_scan_contig(npages, m, m + npages,
+				    alignment, boundary, options) != NULL) {
+					tmp[total++] = m;
+					ok++;
+				}
+				if (pa - pa0 < alignment)
+					break;
+				pa -= alignment;
+			}
+			if (total == nruns && (pa > pa0 || i > 0))
+				early = true;
+		}
+		counter_u64_add(reclaim_scan_blocks_tried, tried);
+		counter_u64_add(reclaim_scan_blocks_ok, ok);
+		goto out;
+	}
+
 	for (i = nsegs - 1; i >= 0 && total < nruns; i--) {
 		limit = sb[i][1];
 		for (we = sb[i][1]; we > sb[i][0] && total < nruns; we = ws) {
@@ -3525,6 +3584,7 @@ vm_page_scan_contig_topdown(u_long npages, int domain, vm_paddr_t low,
 		if (total == nruns && (ws > sb[i][0] || i > 0))
 			early = true;
 	}
+out:
 	if (early)
 		counter_u64_add(reclaim_scan_early, 1);
 	for (j = 0; j < total; j++)
