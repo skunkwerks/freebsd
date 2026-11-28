@@ -26,6 +26,15 @@ SRCS+=	dpaa2_console.c
 SRCS+=	bus_if.h device_if.h miibus_if.h
 SRCS+=	pcib_if.h pci_if.h
 
+# dpaa2_mc.c, dpaa2_ni.c and dpaa2_console.c are always compiled and have
+# #ifdef FDT blocks which include <dev/ofw/ofw_bus.h>, which in turn includes
+# the generated ofw_bus_if.h.  Whether those blocks are compiled is decided by
+# opt_platform.h, which config.mk fills in from MK_FDT -- not by OPT_FDT, which
+# kern.opts.mk only derives when KERNBUILDDIR is set, i.e. under buildkernel.
+# In a standalone module build the two disagree, so this header has to be
+# generated unconditionally or the build fails.  It is harmless when unused.
+SRCS+=	ofw_bus_if.h
+
 SRCS+=	opt_acpi.h
 SRCS+=	opt_platform.h
 SRCS+=	opt_rss.h
