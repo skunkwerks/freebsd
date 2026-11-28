@@ -3,17 +3,19 @@
 .\"
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\"
-.Dd February 6, 2024
+.Dd October 7, 2026
 .Dt HASH 3lua
 .Os
 .Sh NAME
-.Nm new ,
+.Nm sha256 ,
 .Nm update ,
 .Nm digest ,
-.Nm hexdigest
-.Nd Lua Cryptographic hash module.
+.Nm hexdigest ,
+.Nm digest_size ,
+.Nm block_size
+.Nd Lua cryptographic hash module
 .Sh DESCRIPTION
-The built-in cryptographic hashing Lua bindings for the are available via the
+The built-in cryptographic hashing Lua bindings are available via the
 .Ic hash
 table.
 .Ss Supported Hashing Schemes
@@ -23,29 +25,44 @@ The following hashing schemes are supported by the hash module.
 sha256
 .El
 .Ss APIs Supported
-.Bl -tag -width asdf -compact
-.It Fn new data
-Compute a digest based on the
-.Va data .
-.It Fn update Va data
+.Bl -tag -width indent
+.It Fn hash.sha256 Op data
+Return a new SHA-256 digest object, initialised with
+.Fa data
+if it is given.
+.It Fn obj:update data
 Using the current digest, process
-.Va data
+.Fa data
 to compute a new digest as if all prior data had been concatenated together.
-.It Fn digest
-Return the hashed digest as a binary array.
-This resets the context.
-.It Fn hexdigest
-Take
-.Fn digest
-and convert it to an upper case hex string.
-This resets the context.
-.It Va digest_size
-Return the size of the digest, in bytes.
-.It Va block_size
-Return the block size used in bytes.
+.It Fn obj:digest
+Finalize the digest and return it as a binary string.
+This clears the context, so the object cannot be used afterwards.
+.It Fn obj:hexdigest
+Finalize the digest and return it as a lower case hex string.
+This clears the context, so the object cannot be used afterwards.
+.It Va obj.digest_size
+The size of the digest, in bytes.
+.It Va obj.block_size
+The block size of the hash, in bytes.
 .El
 .Sh EXAMPLES
+Hash data fed in pieces:
+.Bd -literal -offset indent
+local hash = require "hash"
+local h = hash.sha256()
+h:update("Hello, ")
+h:update("World!")
+print(h:hexdigest())
+.Ed
+.Pp
+Hash a string in one call and inspect the digest size:
+.Bd -literal -offset indent
+local h = hash.sha256("abc")
+print(h.digest_size)	-- 32
+print(#h:digest())	-- 32
+.Ed
 .Sh SEE ALSO
+.Xr flua 1 ,
 .Xr sha256 3
 .Sh AUTHORS
 The
