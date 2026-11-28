@@ -24,7 +24,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd September 17, 2026
+.Dd October 30, 2026
 .Dt BHYVE_CONFIG 5
 .Os
 .Sh NAME
@@ -317,6 +317,19 @@ process.
 The
 .Ql tcp=ip:port
 backend listens for TCP connections.
+.It Va fdt.bootargs Ta string Ta Ta
+Kernel command line, passed to the guest in the
+.Va bootargs
+property of the device tree's
+.Pa /chosen
+node.
+A
+.Fx
+kernel booted without a loader reads it when it starts with
+.Dq FreeBSD: .
+The kernel sets each
+.Ar name Ns = Ns Ar value
+word in it as a kernel environment variable.
 .El
 .Sh DEVICE SETTINGS
 Device settings are stored under a device node.

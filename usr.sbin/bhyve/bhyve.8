@@ -120,6 +120,14 @@ package provides a UEFI firmware that can be used to boot the guest;
 on arm64 the
 .Pa u-boot-bhyve-arm64
 package provides a U-Boot image that can be used to boot the guest.
+On arm64, the boot ROM can also be a kernel in the Linux arm64 Image format,
+such as the
+.Pa kernel.bin
+of a
+.Fx
+kernel build.
+That kernel boots without U-Boot or a loader.
+The kernel must have the drivers it needs compiled in.
 .Pp
 .Nm
 runs until the guest operating system reboots (if
@@ -1324,6 +1332,16 @@ To do the same on arm64:
 .Bd -literal -offset indent
 bhyve -c 2 -s 0,hostbridge -s 1,virtio-blk,/my/image -o console=stdio \\
   -o bootrom=/usr/local/share/u-boot/u-boot-bhyve-arm64/u-boot.bin -m 1G vm1
+.Ed
+.Pp
+To boot a
+.Fx
+kernel directly on arm64, with its root file system on the
+same image:
+.Bd -literal -offset indent
+bhyve -c 2 -s 0,hostbridge -s 1,virtio-blk,/my/image -s 2,virtio-rnd \\
+  -o console=stdio -o bootrom=/boot/kernel.bin \\
+  -o fdt.bootargs="FreeBSD:vfs.root.mountfrom=ufs:/dev/vtbd0p2" -m 1G vm1
 .Ed
 .Pp
 Run a 24 GiB single-CPU virtual machine with three network ports, one of which
