@@ -957,7 +957,7 @@ p9_client_read(struct p9_fid *fid, uint64_t offset, uint32_t count, char *data)
 	P9_DEBUG(PROTO, "RREAD count %d\n", count);
 
 	if (count == 0) {
-		error = -EIO;
+		error = EIO;
 		P9_DEBUG(ERROR, "%s: EIO error in client_read \n", __func__);
 		goto out;
 	}
