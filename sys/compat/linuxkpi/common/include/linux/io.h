@@ -432,7 +432,17 @@ devm_ioremap(struct device *dev, resource_size_t offset, resource_size_t size)
 #define	ioremap(addr, size)						\
     _ioremap_attr((addr), (size), VM_MEMATTR_UNCACHEABLE)
 #endif
-#ifdef VM_MEMATTR_WRITE_COMBINING
+#if defined(__aarch64__)
+/*
+ * arm64 VM_MEMATTR_WRITE_COMBINING is Normal write-through *cacheable*,
+ * which is wrong for a PCIe BAR.  Linux maps ioremap_wc() as Normal
+ * non-cacheable; do the same.  On Ampere Altra, the erratum 82288
+ * workaround in _ioremap_attr(), when applied, maps PCIe windows as
+ * Device-nGnRE instead.
+ */
+#define	ioremap_wc(addr, size)						\
+    _ioremap_attr((addr), (size), VM_MEMATTR_UNCACHEABLE)
+#elif defined(VM_MEMATTR_WRITE_COMBINING)
 #define	ioremap_wc(addr, size)						\
     _ioremap_attr((addr), (size), VM_MEMATTR_WRITE_COMBINING)
 #else
@@ -442,9 +452,87 @@ devm_ioremap(struct device *dev, resource_size_t offset, resource_size_t size)
     _ioremap_attr((addr), (size), VM_MEMATTR_WRITE_BACK)
 void iounmap(void *addr);
 
+#if defined(__aarch64__)
+/*
+ * The arm64 memcpy()/memset() use unaligned LDP/STP and DC ZVA, which take
+ * an alignment fault on Device memory (and DC ZVA must never target MMIO).
+ * Use naturally aligned accesses only, like Linux arch/arm64/kernel/io.c:
+ * byte head until the I/O side is 8-byte aligned, 8-byte body, byte tail.
+ */
+static inline void
+memcpy_fromio(void *to, const volatile void *from, size_t count)
+{
+	const volatile uint8_t *f = from;
+	uint8_t *t = to;
+
+	while (count > 0 && ((uintptr_t)f & 7) != 0) {
+		*t++ = *(const volatile uint8_t *)f++;
+		count--;
+	}
+	while (count >= 8) {
+		uint64_t v = *(const volatile uint64_t *)f;
+		__builtin_memcpy(t, &v, 8);
+		t += 8; f += 8; count -= 8;
+	}
+	while (count > 0) {
+		*t++ = *(const volatile uint8_t *)f++;
+		count--;
+	}
+	__io_ar();
+}
+
+static inline void
+memcpy_toio(volatile void *to, const void *from, size_t count)
+{
+	volatile uint8_t *t = to;
+	const uint8_t *f = from;
+
+	__io_bw();
+	while (count > 0 && ((uintptr_t)t & 7) != 0) {
+		*(volatile uint8_t *)t++ = *f++;
+		count--;
+	}
+	while (count >= 8) {
+		uint64_t v;
+
+		__builtin_memcpy(&v, f, 8);
+		*(volatile uint64_t *)t = v;
+		t += 8; f += 8; count -= 8;
+	}
+	while (count > 0) {
+		*(volatile uint8_t *)t++ = *f++;
+		count--;
+	}
+}
+
+static inline void
+memset_io(volatile void *to, int c, size_t count)
+{
+	volatile uint8_t *t = to;
+	uint64_t v = (uint8_t)c;
+
+	v |= v << 8;
+	v |= v << 16;
+	v |= v << 32;
+	__io_bw();
+	while (count > 0 && ((uintptr_t)t & 7) != 0) {
+		*(volatile uint8_t *)t++ = (uint8_t)c;
+		count--;
+	}
+	while (count >= 8) {
+		*(volatile uint64_t *)t = v;
+		t += 8; count -= 8;
+	}
+	while (count > 0) {
+		*(volatile uint8_t *)t++ = (uint8_t)c;
+		count--;
+	}
+}
+#else
 #define	memset_io(a, b, c)	memset((a), (b), (c))
 #define	memcpy_fromio(a, b, c)	memcpy((a), (b), (c))
 #define	memcpy_toio(a, b, c)	memcpy((a), (b), (c))
+#endif
 
 static inline void
 __iowrite32_copy(void *to, const void *from, size_t count)
