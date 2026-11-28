@@ -1,0 +1,65 @@
+.\"
+.\" Copyright (c) 2024 FreeBSD
+.\"
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.Dd October 7, 2026
+.Dt FBSD 3lua
+.Os
+.Sh NAME
+.Nm exec
+.Nd FreeBSD-specific Lua operations module
+.Sh DESCRIPTION
+The
+.Nm fbsd
+module provides
+.Fx Ns -specific
+operations for Lua programs.
+.Ss APIs Supported
+.Bl -tag -width indent
+.It Fn exec argv Op capture
+Runs the program named by the first element of the
+.Fa argv
+table, searched for in
+.Ev PATH ,
+with the remaining elements as its arguments.
+The child's standard input is a pipe from the caller.
+If
+.Fa capture
+is true, its standard output is a pipe to the caller as well; otherwise
+it is shared with the caller.
+Returns a process handle, or
+.Dv nil ,
+an error message and an errno value.
+.El
+.Ss Process Handles
+.Bl -tag -width indent
+.It Fn proc:stdin
+Returns a Lua file handle writing to the child's standard input.
+.It Fn proc:stdout
+Returns a Lua file handle reading from the child's standard output, if
+it was captured.
+.It Fn proc:close
+Waits for the child to exit and closes the pipes.
+This also happens when the handle is garbage collected or leaves a
+.Ic <close>
+scope.
+.El
+.Sh EXAMPLES
+Run a command and read its output:
+.Bd -literal -offset indent
+local fbsd = require "fbsd"
+local proc = assert(fbsd.exec({"ls", "-l", "/tmp"}, true))
+for line in proc:stdout():lines() do
+    print(line)
+end
+proc:close()
+.Ed
+.Sh SEE ALSO
+.Xr flua 1 ,
+.Xr posix_spawnp 3
+.Sh AUTHORS
+The
+.Nm
+man page was written by
+.An FreeBSD
