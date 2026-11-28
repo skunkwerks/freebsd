@@ -2476,6 +2476,7 @@ product HITACHI DVDCAM_USB	0x001e	DVDCAM USB HS Interface
 
 /* Holtek products */
 product HOLTEK F85		0xa030	Holtek USB gaming keyboard
+product HOLTEK KB		0x0269	Holtek USB keyboard
 
 /* Honeywell */
 product HONEYWELL HGI80		0x0102	Honeywell HGI80 Wireless USB Gateway
