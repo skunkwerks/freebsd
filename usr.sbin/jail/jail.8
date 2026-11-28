@@ -26,7 +26,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd August 13, 2026
+.Dd October 19, 2026
 .Dt JAIL 8
 .Os
 .Sh NAME
@@ -742,6 +742,43 @@ This is useful, for example, for allowing a jailed
 to set the audit user ID for an authenticated session.
 However, it gives jailed processes the ability to modify or disable audit
 session state, so should be configured with care.
+.It Va allow.zpool
+Allow privileged processes in the jail to create and manage ZFS pools with
+.Xr zpool 8 .
+Pools may only be built from disks that the jail can open through its own
+.Xr devfs 4 ,
+such as
+.Xr md 4
+devices exposed by
+.Va devfs_ruleset ;
+file vdevs are not allowed.
+A pool created in the jail is attached to it as if its root dataset were
+listed in
+.Va zfs.dataset ,
+gets the
+.Sy jailed
+property, and is kept out of the host cache file.
+The jail may then manage only that pool and pools whose root dataset the host
+has attached to it and has set
+.Sy jailed .
+Importing, splitting and changing vdev paths stay with the host, as does
+cleaning up pools left behind when the jail is removed.
+Exporting or destroying a pool from the jail also removes its root dataset
+from the jail, including one the host attached with
+.Va zfs.dataset .
+The
+.Va securelevel
+must be lower than 2 for the jail to write to disks.
+This permission is effective only together with
+.Va allow.mount
+and
+.Va allow.mount.zfs
+if the pool's datasets are to be mounted in the jail.
+Disk access is raw, so this should be given only to trusted jails, and is
+meant for testing.
+See
+.Sx BUGS
+for the risks.
 .El
 .El
 .Pp
@@ -1651,6 +1688,42 @@ Currently, the simplest answer is to minimize services
 offered on the host, possibly limiting it to services offered from
 .Xr inetd 8
 which is easily configurable.
+.Pp
+The
+.Va allow.zpool
+permission has these known risks and limits:
+.Bl -bullet
+.It
+A jail that can see
+.Pa /dev/mdctl
+can force the
+.Xr md 4
+device under its own pool away.
+The pool then suspends, and
+.Xr zpool 8
+and
+.Xr zfs 8
+commands on the host that need the pool namespace lock may block until
+the host clears or exports the pool.
+The jail cannot clear a suspended pool itself if the pool cannot be read.
+.It
+A
+.Va devfs_ruleset
+that unhides
+.Pa md*
+exposes every
+.Xr md 4
+device on the host.
+The jail may build a pool on any of them that is not already open, which
+destroys its contents.
+Unhide only the units meant for the jail.
+.It
+Pools left behind when the jail is removed stay imported on the host with
+.Sy jailed
+set on their root dataset, and must be exported or destroyed by the host.
+.It
+dRAID distributed spares are refused in a jail.
+.El
 .Sh NOTES
 Great care should be taken when managing directories visible within the jail.
 For example, if a jailed process has its current working directory set to a

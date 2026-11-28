@@ -335,6 +335,250 @@ setaudit_body()
 	    allow.setaudit command=setaudit -m fr ls /
 }
 
+# Helpers for the allow.zpool tests.  Each md(4) device and pool made by a
+# test is recorded in the work directory so that cleanup can remove it.
+zpool_md()
+{
+	local md
+
+	md=$(mdconfig -a -t swap -s 128m) || atf_fail "mdconfig failed"
+	echo "$md" >> mds
+	echo "$md"
+}
+
+zpool_jail()
+{
+	local name=$1
+
+	shift
+	echo "$name" >> jails
+	jail -c name="$name" path=/ persist allow.zpool "$@" >/dev/null || \
+	    atf_fail "jail -c $name failed"
+}
+
+zpool_cleanup_all()
+{
+	local j md p
+
+	if [ -f jails ]; then
+		for j in $(cat jails); do
+			jail -r "$j" 2>/dev/null
+		done
+	fi
+	for p in jailtank jailhost jailname jaildeleg jaildraid; do
+		zpool destroy -f "$p" 2>/dev/null
+	done
+	if [ -f mds ]; then
+		for md in $(cat mds); do
+			mdconfig -d -u "$md" -o force 2>/dev/null
+		done
+	fi
+	true
+}
+
+atf_test_case "zpool" "cleanup"
+zpool_head()
+{
+	atf_set descr 'Test that a jail with allow.zpool can create a pool'
+	atf_set require.user root
+	atf_set require.progs mdconfig zpool
+	atf_set require.kmods zfs
+}
+
+zpool_body()
+{
+	md=$(zpool_md)
+	# Without allow.zpool the jail may not create pools.
+	atf_check -s not-exit:0 -o empty -e not-empty jail -c \
+	    name=zpool_jail path=/ \
+	    command=zpool create -m none jailtank /dev/$md
+	# With it, the jail may create and destroy a pool on a visible disk.
+	atf_check -s exit:0 -o empty -e empty jail -c \
+	    name=zpool_jail path=/ allow.zpool \
+	    command=sh -c "zpool create -m none jailtank /dev/$md && \
+	    zpool destroy jailtank"
+	# File vdevs are refused.
+	truncate -s 128m vdev
+	atf_check -s not-exit:0 -o empty -e not-empty jail -c \
+	    name=zpool_jail path=/ allow.zpool \
+	    command=zpool create -m none jailtank $(pwd)/vdev
+}
+
+zpool_cleanup()
+{
+	zpool_cleanup_all
+}
+
+atf_test_case "zpool_host_pool" "cleanup"
+zpool_host_pool_head()
+{
+	atf_set descr 'Test that allow.zpool does not reach host pools'
+	atf_set require.user root
+	atf_set require.progs mdconfig zpool
+	atf_set require.kmods zfs
+}
+
+zpool_host_pool_body()
+{
+	md=$(zpool_md)
+	md2=$(zpool_md)
+	atf_check zpool create -m none jailhost /dev/$md
+	zpool_jail zpool_host
+	for cmd in "destroy jailhost" "export jailhost" "scrub jailhost" \
+	    "add jailhost /dev/$md2" "set comment=x jailhost" \
+	    "set cachefile=/tmp/x jailhost"; do
+		atf_check -s not-exit:0 -o empty -e not-empty \
+		    jexec zpool_host zpool $cmd
+	done
+	# Calls that act on every pool are refused too.
+	atf_check -s not-exit:0 -o ignore -e not-empty \
+	    jexec zpool_host zpool events
+	atf_check -o ignore zpool list jailhost
+}
+
+zpool_host_pool_cleanup()
+{
+	zpool_cleanup_all
+}
+
+atf_test_case "zpool_name_reuse" "cleanup"
+zpool_name_reuse_head()
+{
+	atf_set descr 'Test that a stale jail claim does not reach a new host pool of the same name'
+	atf_set require.user root
+	atf_set require.progs mdconfig zpool
+	atf_set require.kmods zfs
+}
+
+zpool_name_reuse_body()
+{
+	md=$(zpool_md)
+	md2=$(zpool_md)
+	zpool_jail zpool_reuse
+	atf_check jexec zpool_reuse zpool create -m none jailname /dev/$md
+	# The host takes the pool away, leaving the jail's claim on the name.
+	atf_check zpool export jailname
+	atf_check zpool create -m none jailname /dev/$md2
+	atf_check -s not-exit:0 -o empty -e not-empty \
+	    jexec zpool_reuse zpool destroy jailname
+	atf_check -s not-exit:0 -o empty -e not-empty \
+	    jexec zpool_reuse zpool scrub jailname
+	atf_check -o ignore zpool list jailname
+}
+
+zpool_name_reuse_cleanup()
+{
+	zpool_cleanup_all
+}
+
+atf_test_case "zpool_delegated" "cleanup"
+zpool_delegated_head()
+{
+	atf_set descr 'Test a host pool given to a jail with zfs.dataset'
+	atf_set require.user root
+	atf_set require.progs mdconfig zpool
+	atf_set require.kmods zfs
+}
+
+zpool_delegated_body()
+{
+	md=$(zpool_md)
+	atf_check zpool create -m none -O jailed=on jaildeleg /dev/$md
+	zpool_jail zpool_deleg allow.mount allow.mount.zfs \
+	    zfs.dataset=jaildeleg
+	atf_check jexec zpool_deleg zpool scrub -w jaildeleg
+	# Exporting from the jail also drops the delegation.
+	atf_check jexec zpool_deleg zpool export jaildeleg
+	atf_check zpool import -d /dev/$md jaildeleg
+	atf_check -s not-exit:0 -o empty -e not-empty \
+	    jexec zpool_deleg zpool scrub jaildeleg
+}
+
+zpool_delegated_cleanup()
+{
+	zpool_cleanup_all
+}
+
+atf_test_case "zpool_busy" "cleanup"
+zpool_busy_head()
+{
+	atf_set descr 'Test that a jail cannot take a disk already in use'
+	atf_set require.user root
+	atf_set require.progs mdconfig zpool
+	atf_set require.kmods zfs
+}
+
+zpool_busy_body()
+{
+	md=$(zpool_md)
+	atf_check zpool create -m none jailhost /dev/$md
+	zpool_jail zpool_busy
+	atf_check -s not-exit:0 -o empty -e not-empty \
+	    jexec zpool_busy zpool create -f -m none jailtank /dev/$md
+	atf_check -o match:ONLINE zpool list -H -o health jailhost
+}
+
+zpool_busy_cleanup()
+{
+	zpool_cleanup_all
+}
+
+atf_test_case "zpool_securelevel" "cleanup"
+zpool_securelevel_head()
+{
+	atf_set descr 'Test that allow.zpool cannot write disks at securelevel 2'
+	atf_set require.user root
+	atf_set require.progs mdconfig zpool
+	atf_set require.kmods zfs
+}
+
+zpool_securelevel_body()
+{
+	md=$(zpool_md)
+	zpool_jail zpool_slevel securelevel=2
+	atf_check -s not-exit:0 -o empty -e not-empty \
+	    jexec zpool_slevel zpool create -f -m none jailtank /dev/$md
+}
+
+zpool_securelevel_cleanup()
+{
+	zpool_cleanup_all
+}
+
+atf_test_case "zpool_draid_spare" "cleanup"
+zpool_draid_spare_head()
+{
+	atf_set descr 'Test that dRAID distributed spares are refused in a jail'
+	atf_set require.user root
+	atf_set require.progs mdconfig zpool
+	atf_set require.kmods zfs
+}
+
+zpool_draid_spare_body()
+{
+	disks=""
+	for i in 1 2 3 4; do
+		disks="$disks /dev/$(zpool_md)"
+	done
+	zpool_jail zpool_draid
+	atf_check -s not-exit:0 -o empty -e not-empty \
+	    jexec zpool_draid zpool create -m none jaildraid \
+	    draid1:2d:1s $disks
+	# The same layout without a distributed spare is fine.
+	atf_check jexec zpool_draid zpool create -m none jaildraid \
+	    draid1:2d $disks
+	atf_check jexec zpool_draid zpool destroy jaildraid
+}
+
+zpool_draid_spare_cleanup()
+{
+	zpool_cleanup_all
+}
+
+# A test that the host survives a jail forcing away the md(4) device under
+# its own pool is left out on purpose: the pool suspends, and host zpool
+# commands may block until it is cleared.  See BUGS in jail(8).
+
 atf_init_test_cases()
 {
 	atf_add_test_case "basic"
@@ -344,4 +588,11 @@ atf_init_test_cases()
 	atf_add_test_case "jid_name_set"
 	atf_add_test_case "param_consistency"
 	atf_add_test_case "setaudit"
+	atf_add_test_case "zpool"
+	atf_add_test_case "zpool_host_pool"
+	atf_add_test_case "zpool_name_reuse"
+	atf_add_test_case "zpool_delegated"
+	atf_add_test_case "zpool_busy"
+	atf_add_test_case "zpool_securelevel"
+	atf_add_test_case "zpool_draid_spare"
 }
