@@ -414,6 +414,22 @@ static int pci_clear_bars;
 SYSCTL_INT(_hw_pci, OID_AUTO, clear_bars, CTLFLAG_RDTUN, &pci_clear_bars, 0,
     "Ignore firmware-assigned resources for BARs.");
 
+/*
+ * Firmware may assign the same MMIO range to BARs of two different devices.
+ * Nothing in the resource layer compares one device's BAR against another's,
+ * so such an overlap is normally granted twice and the two devices then share
+ * one register window.  Report it always, and refuse it when this is set;
+ * see pci_check_overlap_bar().  Only a BAR that a driver asks for later is
+ * ever refused, since refusing one during the bus pass can disable the
+ * device the root filesystem lives on.
+ */
+static int pci_refuse_overlap_bars = 1;
+SYSCTL_INT(_hw_pci, OID_AUTO, refuse_overlap_bars, CTLFLAG_RDTUN,
+    &pci_refuse_overlap_bars, 0,
+    "Refuse a memory BAR whose range overlaps a BAR already assigned to "
+    "another device on the same bus.  Overlaps are always reported; set to 0 "
+    "to accept them anyway (the two devices then share one register window).");
+
 static int pci_clear_buses;
 SYSCTL_INT(_hw_pci, OID_AUTO, clear_buses, CTLFLAG_RDTUN, &pci_clear_buses, 0,
     "Ignore firmware-assigned bus numbers.");
@@ -3405,6 +3421,100 @@ pci_restore_bars(device_t dev)
 }
 
 /*
+ * Look for a BAR on another device on the same bus that overlaps [start, end).
+ * Returns the conflicting device, or NULL if the range is unique.  Only direct
+ * children of the bus are considered, which covers the case that matters: two
+ * functions of one adapter sitting under one bridge.
+ */
+static void pci_drop_reserved_map(struct resource_list *rl, device_t dev,
+    device_t child, struct resource *res);
+
+static device_t
+pci_find_overlapping_bar(device_t bus, device_t child, int type,
+    rman_res_t start, rman_res_t end)
+{
+	struct pci_devinfo *dinfo;
+	struct resource_list_entry *rle;
+	device_t *children;
+	device_t dev;
+	int i, nchildren;
+
+	if (device_get_children(bus, &children, &nchildren) != 0)
+		return (NULL);
+	dev = NULL;
+	for (i = 0; i < nchildren && dev == NULL; i++) {
+		if (children[i] == child)
+			continue;
+		dinfo = device_get_ivars(children[i]);
+		if (dinfo == NULL)
+			continue;
+		STAILQ_FOREACH(rle, &dinfo->resources, link) {
+			if (rle->type != type)
+				continue;
+			/*
+			 * Skip entries that carry no address.  pci_add_map()
+			 * records a firmware-assigned range in the resource
+			 * list with res == NULL; those entries are real and
+			 * must be compared.  Entries that were deleted keep
+			 * count == 0, and an entry the firmware left for the
+			 * parent to place is recorded as [0, ~0], which would
+			 * otherwise match every request.
+			 */
+			if (rle->count == 0)
+				continue;
+			if (rle->start == 0 && rle->end == ~(rman_res_t)0)
+				continue;
+			if (rle->start <= end && start <= rle->end) {
+				dev = children[i];
+				break;
+			}
+		}
+	}
+	free(children, M_TEMP);
+	return (dev);
+}
+
+/*
+ * Report, and optionally refuse, a BAR allocation that overlaps a range
+ * already claimed by another device.  Firmware sometimes hands two devices
+ * (or two functions of one device) the same aperture; the resource layer
+ * cannot see that, because each device's BAR is valid within its own list, so
+ * both are granted and the two devices silently share one register window.
+ *
+ * Only memory BARs are policed.  I/O port ranges are small, frequently reused
+ * across bridge legs and functionally interchangeable, and refusing them broke
+ * boot on GB10 when this check was applied to every resource type at once.
+ *
+ * Reporting never changes the allocation.  A caller that can safely give the
+ * range back passes allow_refuse and gets EBUSY when refusal is enabled;
+ * callers running during the bus pass must not, because a BAR that cannot be
+ * placed there may be the one the root device needs.
+ *
+ * Returns 0 to accept the allocation, EBUSY to refuse it.
+ */
+static int
+pci_check_overlap_bar(device_t bus, device_t child, int type,
+    rman_res_t start, rman_res_t end, bool allow_refuse)
+{
+	device_t other;
+	bool refuse;
+
+	if (type != SYS_RES_MEMORY)
+		return (0);
+
+	other = pci_find_overlapping_bar(bus, child, type, start, end);
+	if (other == NULL)
+		return (0);
+
+	refuse = pci_refuse_overlap_bars != 0 && allow_refuse;
+	device_printf(child,
+	    "range %#jx-%#jx overlaps %s, which already claims part of it%s\n",
+	    (uintmax_t)start, (uintmax_t)end, device_get_nameunit(other),
+	    refuse ? "; refusing allocation" : " (shared register window)");
+	return (refuse ? EBUSY : 0);
+}
+
+/*
  * Add a resource based on a pci map register. Return 1 if the map
  * register is a 32bit map register or 2 if it is a 64bit register.
  */
@@ -3572,6 +3682,8 @@ pci_add_map(device_t bus, device_t dev, int reg, struct resource_list *rl,
 			    pci_get_domain(dev), pci_get_bus(dev),
 			    pci_get_slot(dev), pci_get_function(dev), reg);
 	} else {
+		pci_check_overlap_bar(bus, dev, type, rman_get_start(res),
+		    rman_get_end(res), false);
 		start = rman_get_start(res);
 		pci_write_bar(dev, pm, start);
 	}
@@ -6103,6 +6215,36 @@ DB_SHOW_COMMAND_FLAGS(pciregs, db_pci_dump, DB_CMD_MEMSAFE)
 }
 #endif /* DDB */
 
+/*
+ * Return the BAR range owned by a lazy pci_reserve_map() reservation to the
+ * parent bus and delete its resource_list entry.
+ *
+ * rman_release_resource() is the only call that returns the range to the rman,
+ * and it also returns *res to the rman's free pool: the pointer is dead
+ * afterwards and must not be passed to resource_list_release(), which would
+ * read rman_get_type()/rman_get_rid() from a freed struct (panic observed as
+ * `rman_get_type+0x10` <- resource_list_release() <- here, 2026-10-20).
+ * So find the entry first, take type/rid from it, then release the range and
+ * clear the entry, so that resource_list_delete() does not panic on rle->res.
+ */
+static void
+pci_drop_reserved_map(struct resource_list *rl, device_t dev, device_t child,
+    struct resource *res)
+{
+	struct resource_list_entry *rle;
+	int type, rid;
+
+	type = rman_get_type(res);
+	rid = rman_get_rid(res);
+	rle = resource_list_find(rl, type, rid);
+	rman_release_resource(res);
+	if (rle != NULL) {
+		rle->res = NULL;
+		rle->flags &= ~(RLE_RESERVED | RLE_ALLOCATED);
+		resource_list_delete(rl, type, rid);
+	}
+}
+
 struct resource *
 pci_reserve_map(device_t dev, device_t child, int type, int rid,
     rman_res_t start, rman_res_t end, rman_res_t count, u_int num,
@@ -6209,7 +6351,24 @@ pci_reserve_map(device_t dev, device_t child, int type, int rid,
 	    cmd & ~(PCI_BAR_MEM(map) ? PCIM_CMD_MEMEN : PCIM_CMD_PORTEN), 2);
 
 	map = rman_get_start(res);
-	pci_write_bar(child, pm, map);
+	/*
+	 * Restore the BAR register first: "map" is the bootstrap-time value of
+	 * the register and both it and "pm" outlive "res".  Then give the range
+	 * back so a later request can relocate it.
+	 *
+	 * Use pci_drop_reserved_map(), never resource_list_release(): by the
+	 * time the range can be given back "res" is either dead (the rman
+	 * returns it to its free pool) or the entry is RLE_RESERVED without
+	 * RLE_ALLOCATED, so both orders of release/delete panic.
+	 */
+	if (pci_check_overlap_bar(dev, child, type, map,
+	    rman_get_end(res), true) != 0) {
+		pci_write_bar(child, pm, map);
+		pci_drop_reserved_map(rl, dev, child, res);
+		res = NULL;
+	} else {
+		pci_write_bar(child, pm, map);
+	}
 
 	/* Restore the original value of the CMD register */
 	pci_write_config(child, PCIR_COMMAND, cmd, 2);
