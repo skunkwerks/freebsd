@@ -1,4 +1,5 @@
 .include <src.lua.mk>
+.include <src.opts.mk>
 
 PACKAGE=	flua
 
@@ -38,6 +39,9 @@ CFLAGS+=	-DBOOTSTRAP_FLUA_PATH=\"${FLUA_PATH:Q}\"
 
 FLUA_MODULES+=	libfreebsd
 SUBDIR+=	${FLUA_MODULES}
+
+HAS_TESTS=
+SUBDIR.${MK_TESTS}+=	tests
 
 .endif
 
