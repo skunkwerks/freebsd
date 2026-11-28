@@ -140,6 +140,27 @@ SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, queue_ops,
     CTLFLAG_RD, &queue_ops,
     "Number of batched queue operations");
 
+static int vm_page_reclaim_fastalloc = 1;
+SYSCTL_INT(_vm, OID_AUTO, reclaim_fastalloc, CTLFLAG_RWTUN,
+    &vm_page_reclaim_fastalloc, 0,
+    "Take replacement pages for contiguous reclamation from the O(1) "
+    "page allocator before the range-constrained search");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_fast_ok);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_fast_ok,
+    CTLFLAG_RD, &reclaim_fast_ok,
+    "Relocation targets taken from the O(1) page allocator");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_fast_spare);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_fast_spare,
+    CTLFLAG_RD, &reclaim_fast_spare,
+    "O(1) relocation targets rejected for their address");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_slow);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_slow,
+    CTLFLAG_RD, &reclaim_slow,
+    "Relocation targets taken from the range-constrained search");
+
 static COUNTER_U64_DEFINE_EARLY(queue_nops);
 SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, queue_nops,
     CTLFLAG_RD, &queue_nops,
@@ -3010,15 +3031,16 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
     vm_paddr_t high)
 {
 	struct vm_domain *vmd;
-	struct spglist free;
+	struct spglist free, spare;
 	vm_object_t object;
 	vm_paddr_t pa;
 	vm_page_t m, m_end, m_new;
-	int error, order, req;
+	int error, order, req, tries;
 
 	KASSERT((req_class & VM_ALLOC_CLASS_MASK) == req_class,
 	    ("req_class is not an allocation class"));
 	SLIST_INIT(&free);
+	SLIST_INIT(&spare);
 	error = 0;
 	m = m_run;
 	m_end = m_run + npages;
@@ -3071,6 +3093,42 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 					req = req_class;
 					if ((m->flags & PG_NODUMP) != 0)
 						req |= VM_ALLOC_NODUMP;
+					/*
+					 * For one page, the range-constrained
+					 * allocator walks the free lists
+					 * linearly under the free lock, which
+					 * on fragmented memory costs far more
+					 * than the copy.  Try the O(1)
+					 * allocator first and accept its page
+					 * if it lies above "high" or below
+					 * "m_run"; hold on to any other page
+					 * until the run is done, so that it
+					 * cannot be handed out again here.
+					 */
+					m_new = NULL;
+					for (tries = 0; vm_page_reclaim_fastalloc &&
+					    tries < 4; tries++) {
+						m_new =
+						    vm_page_alloc_noobj_domain(
+						    domain, req);
+						if (m_new == NULL)
+							break;
+						pa = VM_PAGE_TO_PHYS(m_new);
+						if (pa >= high ||
+						    pa < VM_PAGE_TO_PHYS(m_run)) {
+							counter_u64_add(
+							    reclaim_fast_ok, 1);
+							break;
+						}
+						counter_u64_add(
+						    reclaim_fast_spare, 1);
+						SLIST_INSERT_HEAD(&spare, m_new,
+						    plinks.s.ss);
+						m_new = NULL;
+					}
+					if (m_new != NULL)
+						goto got_new;
+					counter_u64_add(reclaim_slow, 1);
 					if (trunc_page(high) !=
 					    ~(vm_paddr_t)PAGE_MASK) {
 						m_new =
@@ -3100,6 +3158,7 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 						error = ENOMEM;
 						goto unlock;
 					}
+got_new:
 
 					/*
 					 * Unmap the page and check for new
@@ -3175,9 +3234,32 @@ unlock:
 				order = 0;
 #endif
 			vm_domain_free_unlock(vmd);
-			if (order == VM_NFREEORDER)
-				error = EINVAL;
+			if (order == VM_NFREEORDER) {
+				vm_page_t s;
+
+				/*
+				 * A page held as a rejected O(1) target is
+				 * free for the purpose of this run.
+				 */
+				SLIST_FOREACH(s, &spare, plinks.s.ss) {
+					if (s == m) {
+						order = 0;
+						break;
+					}
+				}
+				if (order == VM_NFREEORDER)
+					error = EINVAL;
+			}
 		}
+	}
+	/*
+	 * Rejected O(1) targets go back to the buddy queues, not to a per-CPU
+	 * cache, so that the pages inside "m_run" can coalesce.
+	 */
+	while ((m = SLIST_FIRST(&spare)) != NULL) {
+		SLIST_REMOVE_HEAD(&spare, plinks.s.ss);
+		if (vm_page_free_prep(m))
+			SLIST_INSERT_HEAD(&free, m, plinks.s.ss);
 	}
 	if ((m = SLIST_FIRST(&free)) != NULL) {
 		int cnt;
