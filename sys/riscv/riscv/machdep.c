@@ -99,6 +99,7 @@
 #ifdef FDT
 #include <contrib/libfdt/libfdt.h>
 #include <dev/fdt/fdt_common.h>
+#include <dev/ofw/ofw_bus_subr.h>
 #include <dev/ofw/openfirm.h>
 #endif
 
@@ -305,6 +306,20 @@ init_proc0(void *kstack)
 }
 
 #ifdef FDT
+/*
+ * bhyve has no CPUID to ask, as x86 guests do.  Its device tree root node
+ * is compatible with "freebsd,bhyve" instead.
+ */
+static void
+identify_hypervisor_fdt(void)
+{
+	phandle_t root;
+
+	root = OF_finddevice("/");
+	if (root != -1 && ofw_bus_node_is_compatible(root, "freebsd,bhyve"))
+		vm_guest = VM_GUEST_BHYVE;
+}
+
 static void
 try_load_dtb(void)
 {
@@ -331,6 +346,8 @@ try_load_dtb(void)
 
 	if (OF_init((void *)dtbp) != 0)
 		panic("OF_init failed with the found device tree");
+
+	identify_hypervisor_fdt();
 }
 #endif
 
