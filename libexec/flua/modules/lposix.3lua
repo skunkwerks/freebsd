@@ -10,6 +10,7 @@
 .Nm posix.fnmatch ,
 .Nm posix.libgen ,
 .Nm posix.stdlib ,
+.Nm posix.sys.socket ,
 .Nm posix.sys.stat ,
 .Nm posix.sys.utsname ,
 .Nm posix.sys.wait ,
@@ -40,6 +41,25 @@ Standard library functions.
 .Bl -bullet -compact
 .It
 .Fn realpath path
+.El
+.It Va posix.sys.socket
+Socket operations.
+Only
+.Dv AF_UNIX
+sockets are supported; the sockaddr table has the fields
+.Va family
+(optional, defaults to
+.Dv AF_UNIX )
+and
+.Va path .
+.Bl -bullet -compact
+.It
+.Fo socket
+.Fa domain type
+.Op Fa protocol
+.Fc
+.It
+.Fn connect fd sockaddr
 .El
 .It Va posix.sys.stat
 File status operations.
@@ -103,8 +123,32 @@ else
     posix.sys.wait.wait()
 end
 .Ed
+.Pp
+Connect to a
+.Ux Ns -domain
+socket and exchange a message:
+.Bd -literal -offset indent
+local socket = posix.sys.socket
+local unistd = posix.unistd
+
+local fd, err = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+if not fd then
+    error("socket: " .. err)
+end
+local ok, err = socket.connect(fd, { path = "/var/run/example.sock" })
+if not ok then
+    error("connect: " .. err)
+end
+unistd.write(fd, "hello\en")
+local reply = unistd.read(fd, 1024)
+print(reply)
+unistd.close(fd)
+.Ed
 .Sh SEE ALSO
-.Xr flua 1
+.Xr flua 1 ,
+.Xr connect 2 ,
+.Xr socket 2 ,
+.Xr unix 4
 .Sh AUTHORS
 The
 .Nm

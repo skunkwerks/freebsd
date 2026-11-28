@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 
@@ -544,6 +546,76 @@ err:
 	return (3);
 }
 
+static int
+lua_socket(lua_State *L)
+{
+	int domain, type, protocol, fd;
+
+	enforce_max_args(L, 3);
+	domain = luaL_checkinteger(L, 1);
+	type = luaL_checkinteger(L, 2);
+	protocol = luaL_optinteger(L, 3, 0);
+
+	fd = socket(domain, type, protocol);
+	if (fd < 0) {
+		lua_pushnil(L);
+		lua_pushstring(L, strerror(errno));
+		lua_pushinteger(L, errno);
+		return (3);
+	}
+
+	lua_pushinteger(L, fd);
+	return (1);
+}
+
+/*
+ * connect(fd, { family = AF_UNIX, path = "/path/to/socket" })
+ *
+ * Only AF_UNIX stream/dgram sockets are supported
+ */
+static int
+lua_connect(lua_State *L)
+{
+	struct sockaddr_un sun;
+	const char *path;
+	size_t pathlen;
+	int error, family, fd;
+
+	enforce_max_args(L, 2);
+	fd = luaL_checkinteger(L, 1);
+	luaL_checktype(L, 2, LUA_TTABLE);
+
+	lua_getfield(L, 2, "family");
+	family = luaL_optinteger(L, -1, AF_UNIX);
+	lua_pop(L, 1);
+	if (family != AF_UNIX)
+		return (luaL_argerror(L, 2, "only AF_UNIX is supported"));
+
+	lua_getfield(L, 2, "path");
+	path = lua_tolstring(L, -1, &pathlen);
+	if (path == NULL)
+		return (luaL_argerror(L, 2, "sockaddr table needs a 'path'"));
+	if (pathlen >= sizeof(sun.sun_path))
+		return (luaL_argerror(L, 2, "path too long"));
+
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_UNIX;
+	memcpy(sun.sun_path, path, pathlen);
+	sun.sun_len = SUN_LEN(&sun);
+	lua_pop(L, 1);
+
+	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) == -1) {
+		error = errno;
+		lua_pushnil(L);
+		lua_pushstring(L, strerror(error));
+		lua_pushinteger(L, error);
+		return (3);
+	}
+
+	lua_pushinteger(L, 0);
+	return (1);
+}
+
 #define	REG_DEF(n, func)	{ #n, func }
 #define REG_SIMPLE(n)		REG_DEF(n, lua_ ## n)
 static const struct luaL_Reg libgenlib[] = {
@@ -564,6 +636,12 @@ static const struct luaL_Reg fnmatchlib[] = {
 
 static const struct luaL_Reg sys_statlib[] = {
 	REG_SIMPLE(chmod),
+	{ NULL, NULL },
+};
+
+static const struct luaL_Reg sys_socketlib[] = {
+	REG_SIMPLE(socket),
+	REG_SIMPLE(connect),
 	{ NULL, NULL },
 };
 
@@ -624,6 +702,23 @@ luaopen_posix_fnmatch(lua_State *L)
 #undef setkv
 
 	return 1;
+}
+
+static int
+luaopen_posix_sys_socket(lua_State *L)
+{
+	luaL_newlib(L, sys_socketlib);
+
+#define	setkv(f) do {			\
+	lua_pushinteger(L, f);		\
+	lua_setfield(L, -2, #f);	\
+} while (0)
+	setkv(AF_UNIX);
+	setkv(SOCK_STREAM);
+	setkv(SOCK_DGRAM);
+#undef setkv
+
+	return (1);
 }
 
 static int
@@ -688,6 +783,8 @@ luaopen_posix(lua_State *L)
 	lua_setfield(L, -2, "stdlib");
 
 	lua_newtable(L); /* posix.sys */
+	luaL_requiref(L, "posix.sys.socket", luaopen_posix_sys_socket, 0);
+	lua_setfield(L, -2, "socket");
 	luaL_requiref(L, "posix.sys.stat", luaopen_posix_sys_stat, 0);
 	lua_setfield(L, -2, "stat");
 	luaL_requiref(L, "posix.sys.utsname", luaopen_posix_sys_utsname, 0);
