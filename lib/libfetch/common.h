@@ -177,7 +177,7 @@ FILE		*http_request(struct url *, const char *,
 		     struct url_stat *, struct url *, const char *);
 FILE		*http_request_body(struct url *, const char *,
 		     struct url_stat *, struct url *, const char *,
-		     const char *, const char *);
+		     const char *const *, const void *, size_t);
 FILE		*ftp_request(struct url *, const char *,
 		     struct url_stat *, struct url *, const char *);
 

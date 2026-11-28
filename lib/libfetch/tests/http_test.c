@@ -93,7 +93,7 @@ http_server(pid_t *pid)
  * Wait for the server, then return the request it captured.
  */
 static char *
-http_request(pid_t pid)
+http_request(pid_t pid, size_t *lenp)
 {
 	static char buf[8192];
 	FILE *f;
@@ -108,6 +108,8 @@ http_request(pid_t pid)
 	n = fread(buf, 1, sizeof(buf) - 1, f);
 	fclose(f);
 	buf[n] = '\0';
+	if (lenp != NULL)
+		*lenp = n;
 	return (buf);
 }
 
@@ -159,7 +161,7 @@ ATF_TC_BODY(default_headers, tc)
 	http_body(fetchGet(u, ""));
 	fetchFreeURL(u);
 
-	req = http_request(pid);
+	req = http_request(pid, NULL);
 	ATF_REQUIRE_EQ(0, strncmp(req, "GET /path HTTP/1.1\r\n", 20));
 	REQUIRE_HEADER(req, "Accept: */*");
 	REQUIRE_HEADER(req, "Connection: close");
@@ -183,7 +185,7 @@ ATF_TC_BODY(env_headers, tc)
 	http_body(fetchGet(u, ""));
 	fetchFreeURL(u);
 
-	req = http_request(pid);
+	req = http_request(pid, NULL);
 	REQUIRE_HEADER(req, "Accept: text/plain");
 	REQUIRE_HEADER(req, "Referer: http://example.org/");
 	REQUIRE_HEADER(req, "User-Agent: http_test/1");
@@ -200,7 +202,7 @@ ATF_TC_BODY(req_content_type, tc)
 	http_body(fetchReqHTTP(u, "POST", "", "text/plain", "hello"));
 	fetchFreeURL(u);
 
-	req = http_request(pid);
+	req = http_request(pid, NULL);
 	ATF_REQUIRE_EQ(0, strncmp(req, "POST /path HTTP/1.1\r\n", 21));
 	REQUIRE_HEADER(req, "Content-Type: text/plain");
 	REQUIRE_HEADER(req, "Content-Length: 5");
@@ -208,10 +210,97 @@ ATF_TC_BODY(req_content_type, tc)
 	    "missing body in request:\n%s", req);
 }
 
+ATF_TC_WITHOUT_HEAD(req_headers);
+ATF_TC_BODY(req_headers, tc)
+{
+	const char *headers[] = { "X-Test: abc", "Accept: application/json",
+		"User-Agent: http_test/2", NULL };
+	struct url *u;
+	char *req;
+	pid_t pid;
+
+	unsetenv("HTTP_ACCEPT");
+	unsetenv("HTTP_USER_AGENT");
+	u = http_url(http_server(&pid));
+	http_body(fetchReqHTTPHeaders(u, "GET", "", headers, NULL, 0));
+	fetchFreeURL(u);
+
+	req = http_request(pid, NULL);
+	ATF_REQUIRE_EQ(0, strncmp(req, "GET /path HTTP/1.1\r\n", 20));
+	REQUIRE_HEADER(req, "X-Test: abc");
+	REQUIRE_HEADER(req, "Accept: application/json");
+	REQUIRE_HEADER(req, "User-Agent: http_test/2");
+	ATF_REQUIRE_MSG(strstr(req, "Accept: */*") == NULL,
+	    "default Accept still sent:\n%s", req);
+	ATF_REQUIRE_MSG(strstr(req, _LIBFETCH_VER) == NULL,
+	    "default User-Agent still sent:\n%s", req);
+	REQUIRE_NO_HEADER(req, "Content-Length");
+}
+
+ATF_TC_WITHOUT_HEAD(req_body_len);
+ATF_TC_BODY(req_body_len, tc)
+{
+	static const char body[] = "a\0b";
+	const char *headers[] = { "Content-Type: application/octet-stream",
+		NULL };
+	struct url *u;
+	char *req, *end;
+	size_t len;
+	pid_t pid;
+
+	u = http_url(http_server(&pid));
+	http_body(fetchReqHTTPHeaders(u, "PUT", "", headers, body, 3));
+	fetchFreeURL(u);
+
+	req = http_request(pid, &len);
+	ATF_REQUIRE_EQ(0, strncmp(req, "PUT /path HTTP/1.1\r\n", 20));
+	REQUIRE_HEADER(req, "Content-Type: application/octet-stream");
+	REQUIRE_HEADER(req, "Content-Length: 3");
+	end = strstr(req, "\r\n\r\n");
+	ATF_REQUIRE(end != NULL);
+	ATF_REQUIRE_EQ(3, len - (end + 4 - req));
+	ATF_REQUIRE_EQ(0, memcmp(end + 4, body, 3));
+}
+
+/*
+ * The request must fail with EINVAL before anything is sent, so no server
+ * is listening on the URL's port.
+ */
+static void
+require_rejected(struct url *u, const char *hdr)
+{
+	const char *headers[] = { hdr, NULL };
+
+	ATF_REQUIRE_MSG(fetchReqHTTPHeaders(u, "GET", "", headers, NULL, 0) ==
+		NULL,
+	    "'%s' was accepted", hdr);
+	ATF_REQUIRE_MSG(strstr(fetchLastErrString, "Invalid argument") != NULL,
+	    "unexpected error for '%s': %s", hdr, fetchLastErrString);
+}
+
+ATF_TC_WITHOUT_HEAD(req_bad_header);
+ATF_TC_BODY(req_bad_header, tc)
+{
+	struct url *u;
+
+	u = http_url(1);
+	require_rejected(u, "X-Test: abc\r\nInjected: yes");
+	require_rejected(u, "X-Test");
+	require_rejected(u, ": no name");
+	require_rejected(u, "Host: other.example");
+	require_rejected(u, "connection: keep-alive");
+	require_rejected(u, "Content-Length: 1");
+	require_rejected(u, "Transfer-Encoding: chunked");
+	fetchFreeURL(u);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, default_headers);
 	ATF_TP_ADD_TC(tp, env_headers);
 	ATF_TP_ADD_TC(tp, req_content_type);
+	ATF_TP_ADD_TC(tp, req_headers);
+	ATF_TP_ADD_TC(tp, req_body_len);
+	ATF_TP_ADD_TC(tp, req_bad_header);
 	return (atf_no_error());
 }

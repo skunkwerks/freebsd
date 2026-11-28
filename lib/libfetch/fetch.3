@@ -24,7 +24,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd June 27, 2026
+.Dd October 7, 2026
 .Dt FETCH 3
 .Os
 .Sh NAME
@@ -114,6 +114,8 @@
 .Fn fetchListHTTP "struct url *u" "const char *flags"
 .Ft FILE *
 .Fn fetchReqHTTP "struct url *u" "const char *method" "const char *flags" "const char *content_type" "const char *body"
+.Ft FILE *
+.Fn fetchReqHTTPHeaders "struct url *u" "const char *method" "const char *flags" "const char * const *headers" "const void *body" "size_t body_len"
 .Ft FILE *
 .Fn fetchXGetFTP "struct url *u" "struct url_stat *us" "const char *flags"
 .Ft FILE *
@@ -414,6 +416,36 @@ to the intended verb, such as
 and
 .Fa body
 to the content.
+.Pp
+The function
+.Fn fetchReqHTTPHeaders
+additionally takes
+.Fa headers ,
+a NULL-terminated array of complete request header lines such as
+.Ql "X-Token: secret" ,
+which are sent with the request, and the length of
+.Fa body
+in
+.Fa body_len ,
+so the body may contain NUL bytes.
+A caller-supplied
+.Li Accept ,
+.Li Referer
+or
+.Li User-Agent
+header replaces the one the library would otherwise send.
+Each header must contain a colon and no line breaks, and may not be
+one of the
+.Li Host ,
+.Li Connection ,
+.Li Content-Length
+or
+.Li Transfer-Encoding
+headers the library derives from the request itself; otherwise the
+request fails with
+.Er EINVAL .
+The headers are not sent again when the server redirects the request
+to a different host.
 .Pp
 Since there seems to be no good way of implementing the HTTP PUT
 method in a manner consistent with the rest of the
