@@ -108,6 +108,7 @@ SUBDIR=	\
 	dummymbuf \
 	dummynet \
 	${_dwwdt} \
+	${_sbsa_wdt} \
 	e6000sw \
 	${_efirt} \
 	${_em} \
@@ -683,6 +684,11 @@ _mpi3mr=mpi3mr
 # Specific to the Raspberry Pi.
 .if ${MACHINE_CPUARCH} == "aarch64"
 _genet=		genet
+.endif
+
+# ARM SBSA Generic Watchdog (ACPI GTDT), used on arm64 servers such as GB10.
+.if ${MACHINE_CPUARCH} == "aarch64" && ${KERN_OPTS:MDEV_ACPI}
+_sbsa_wdt=	sbsa_wdt
 .endif
 
 .if ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_CPUARCH} == "aarch64" || \
