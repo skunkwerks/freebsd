@@ -328,12 +328,18 @@ rman_adjust_resource(struct resource *rr, rman_res_t start, rman_res_t end)
 	if (s == NULL)
 		panic("resource not in list");
 #endif
+	/*
+	 * An rman can manage several disjoint regions (e.g. the 32-bit and
+	 * 64-bit memory ranges of a PCI host bridge), so the list neighbours
+	 * of a resource at the edge of a region belong to another region.
+	 * They are not adjacent and must not be used to grow into.
+	 */
 	s = TAILQ_PREV(r, resource_head, r_link);
+	if (s != NULL && s->r_end + 1 != r->r_start)
+		s = NULL;
 	t = TAILQ_NEXT(r, r_link);
-	KASSERT(s == NULL || s->r_end + 1 == r->r_start,
-	    ("prev resource mismatch"));
-	KASSERT(t == NULL || r->r_end + 1 == t->r_start,
-	    ("next resource mismatch"));
+	if (t != NULL && r->r_end + 1 != t->r_start)
+		t = NULL;
 
 	/*
 	 * See if the changes are permitted.  Shrinking is always allowed,
@@ -389,8 +395,10 @@ rman_adjust_resource(struct resource *rr, rman_res_t start, rman_res_t end)
 		new->r_end = start - 1;
 		new->r_rm = rm;
 		mtx_lock(&rm->rm_mtx);
-		r->r_start = start;
 		s = TAILQ_PREV(r, resource_head, r_link);
+		if (s != NULL && s->r_end + 1 != r->r_start)
+			s = NULL;
+		r->r_start = start;
 		if (s != NULL && !(s->r_flags & RF_ALLOCATED)) {
 			s->r_end = start - 1;
 			free(new, M_RMAN);
@@ -404,8 +412,10 @@ rman_adjust_resource(struct resource *rr, rman_res_t start, rman_res_t end)
 		new->r_end = r->r_end;
 		new->r_rm = rm;
 		mtx_lock(&rm->rm_mtx);
-		r->r_end = end;
 		t = TAILQ_NEXT(r, r_link);
+		if (t != NULL && r->r_end + 1 != t->r_start)
+			t = NULL;
+		r->r_end = end;
 		if (t != NULL && !(t->r_flags & RF_ALLOCATED)) {
 			t->r_start = end + 1;
 			free(new, M_RMAN);
