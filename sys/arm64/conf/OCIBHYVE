@@ -26,6 +26,9 @@ include 	"std.nodebug"
 
 ident		OCIBHYVE
 
+# bhyve boots kernel.bin, so build and install it with the kernel.
+makeoptions	WITH_KERNEL_BIN=1
+
 # A root file system and volumes shared from the host over virtio-9p.
 options 	P9FS
 device		virtio_p9fs
