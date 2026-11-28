@@ -191,6 +191,12 @@ SYSCTL_INT(_vm, OID_AUTO, reclaim_scan_cursor, CTLFLAG_RWTUN,
     "last (per domain and run size) and wraps to the top of the range only "
     "when too few runs are found below");
 
+static int vm_page_reclaim_target_above = 1;
+SYSCTL_INT(_vm, OID_AUTO, reclaim_target_above, CTLFLAG_RWTUN,
+    &vm_page_reclaim_target_above, 0,
+    "With windowed (top-down) reclamation, take batched relocation targets "
+    "from above the run before below it");
+
 static COUNTER_U64_DEFINE_EARLY(reclaim_scan_wrap);
 SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_wrap,
     CTLFLAG_RD, &reclaim_scan_wrap,
@@ -3118,6 +3124,7 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 	vm_page_t m, m_end, m_new, tgt[RECLAIM_BATCH_MAX];
 	vm_paddr_t tgt_hi, tgt_lo;
 	int error, itgt, nbatch, ntgt, order, req, tgt_range;
+	bool tgt_above;
 
 	KASSERT((req_class & VM_ALLOC_CLASS_MASK) == req_class,
 	    ("req_class is not an allocation class"));
@@ -3126,6 +3133,14 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 	itgt = ntgt = 0;
 	/* Next target range to refill from: 0, 1, 2, or 3 when all are empty. */
 	tgt_range = trunc_page(high) != ~(vm_paddr_t)PAGE_MASK ? 0 : 1;
+	/*
+	 * The windowed scan walks down from the top of the range, so pages
+	 * moved below the run land where the next scan looks, and the free
+	 * queues must be walked past every free page above the run to find
+	 * them.  Prefer [m_run + npages, high) over [0, m_run) then.
+	 */
+	tgt_above = vm_page_reclaim_target_above != 0 &&
+	    vm_page_reclaim_scan_window > 0;
 	nbatch = imin(vm_page_reclaim_batch, RECLAIM_BATCH_MAX);
 	m = m_run;
 	m_end = m_run + npages;
@@ -3203,7 +3218,10 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 						itgt = ntgt = 0;
 						for (; tgt_range < 3;
 						    tgt_range++) {
-							switch (tgt_range) {
+							switch (tgt_above &&
+							    tgt_range != 0 ?
+							    3 - tgt_range :
+							    tgt_range) {
 							case 0:
 								tgt_lo =
 								    round_page(
