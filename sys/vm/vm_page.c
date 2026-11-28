@@ -184,6 +184,25 @@ SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_early,
     CTLFLAG_RD, &reclaim_scan_early,
     "Windowed reclamation scans that stopped before the bottom of the range");
 
+static int vm_page_reclaim_scan_cursor = 1;
+SYSCTL_INT(_vm, OID_AUTO, reclaim_scan_cursor, CTLFLAG_RWTUN,
+    &vm_page_reclaim_scan_cursor, 0,
+    "Windowed contiguous reclamation resumes below the run it reclaimed "
+    "last (per domain and run size) and wraps to the top of the range only "
+    "when too few runs are found below");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_scan_wrap);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_wrap,
+    CTLFLAG_RD, &reclaim_scan_wrap,
+    "Cursor reclamation scans that also searched above the cursor");
+
+/*
+ * Hint only: where the last windowed reclamation of a given run size found
+ * the run it reclaimed.  Read and written without synchronization.
+ */
+#define	RECLAIM_NCURSORS	16
+static vm_paddr_t vm_page_reclaim_cursor[MAXMEMDOM][RECLAIM_NCURSORS];
+
 static COUNTER_U64_DEFINE_EARLY(queue_nops);
 SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, queue_nops,
     CTLFLAG_RD, &queue_nops,
@@ -3483,6 +3502,7 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 {
 	struct vm_domain *vmd;
 	vm_page_t bounds[2], m_run, _m_runs[2 * NRUNS], *m_runs;
+	vm_paddr_t chigh, cur, *cursor;
 	u_long count, minalign, reclaimed, wpages;
 	int error, i, min_reclaim, nruns, options, req_class;
 	int segind, start_segind, wcount;
@@ -3553,13 +3573,45 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 	    atop((vm_paddr_t)vm_page_reclaim_scan_window << 20) : 0;
 	if (wpages != 0 && wpages < npages)
 		wpages = npages;
+	cursor = wpages != 0 && vm_page_reclaim_scan_cursor != 0 ?
+	    &vm_page_reclaim_cursor[domain][imin(flsl(npages) - 1,
+	    RECLAIM_NCURSORS - 1)] : NULL;
 	for (options = VPSC_NORESERV;;) {
 		bool phys_range_exists = false;
 
-		if (wpages != 0) {
+		cur = cursor != NULL ? *cursor : 0;
+		if (wpages != 0 && cur > low && cur < high) {
+			/*
+			 * Below the cursor first: runs may start below it and
+			 * extend up to it.  Above it only if too few runs.
+			 */
+			chigh = MIN(high, cur + ptoa(npages - 1));
+			wcount = vm_page_scan_contig_topdown(npages, domain,
+			    low, chigh, alignment, boundary, options, wpages,
+			    m_runs, m_runs + nruns, nruns);
+			if (wcount != -2 && wcount < nruns) {
+				int below = wcount < 0 ? 0 : wcount, above;
+
+				counter_u64_add(reclaim_scan_wrap, 1);
+				above = vm_page_scan_contig_topdown(npages,
+				    domain, cur, high, alignment, boundary,
+				    options, wpages, m_runs + below,
+				    m_runs + nruns, nruns - below);
+				if (above == -2)
+					wcount = -2;
+				else if (above >= 0)
+					wcount = below + above;
+				else if (wcount == -1)
+					wcount = -1;
+				else
+					wcount = below;
+			}
+		} else if (wpages != 0) {
 			wcount = vm_page_scan_contig_topdown(npages, domain,
 			    low, high, alignment, boundary, options, wpages,
 			    m_runs, m_runs + nruns, nruns);
+		}
+		if (wpages != 0) {
 			if (wcount == -1) {
 				ret = ERANGE;
 				goto done;
@@ -3609,6 +3661,8 @@ reclaim:
 			error = vm_page_reclaim_run(req_class, domain, npages,
 			    m_run, high);
 			if (error == 0) {
+				if (cursor != NULL)
+					*cursor = VM_PAGE_TO_PHYS(m_run);
 				reclaimed += npages;
 				if (reclaimed >= min_reclaim) {
 					ret = 0;
