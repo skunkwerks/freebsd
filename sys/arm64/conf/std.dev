@@ -93,6 +93,7 @@ device		netmap			# netmap(4) support
 
 # USB support
 options 	USB_DEBUG		# enable debug msgs
+options 	USB_VERBOSE		# include vendor/product name strings in device descriptions
 options 	USB_HOST_ALIGN=64	# Align usb buffers to cache line size.
 device		ohci			# OHCI USB interface
 device		uhci			# UHCI USB interface
