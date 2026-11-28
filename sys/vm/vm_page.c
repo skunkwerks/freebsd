@@ -201,6 +201,18 @@ SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_blocks_ok,
     CTLFLAG_RD, &reclaim_scan_blocks_ok,
     "Candidate blocks found reclaimable by block-wise reclamation scans");
 
+static int vm_page_reclaim_scan_lazy = 1;
+SYSCTL_INT(_vm, OID_AUTO, reclaim_scan_lazy, CTLFLAG_RWTUN,
+    &vm_page_reclaim_scan_lazy, 0,
+    "Windowed contiguous reclamation: first look for only as many runs as "
+    "the request needs, and rescan for the full set only if reclaiming "
+    "those falls short");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_scan_lazy_rescan);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_lazy_rescan,
+    CTLFLAG_RD, &reclaim_scan_lazy_rescan,
+    "Lazy reclamation scans that had to be repeated for the full set of runs");
+
 static int vm_page_reclaim_scan_cursor = 1;
 SYSCTL_INT(_vm, OID_AUTO, reclaim_scan_cursor, CTLFLAG_RWTUN,
     &vm_page_reclaim_scan_cursor, 0,
@@ -3626,8 +3638,9 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 	vm_page_t bounds[2], m_run, _m_runs[2 * NRUNS], *m_runs;
 	vm_paddr_t chigh, cur, *cursor;
 	u_long count, minalign, reclaimed, wpages;
-	int error, i, min_reclaim, nruns, options, req_class;
+	int error, i, min_reclaim, nruns, options, req_class, snruns;
 	int segind, start_segind, wcount;
+	bool lazy;
 	int ret;
 
 	KASSERT(npages > 0, ("npages is 0"));
@@ -3701,6 +3714,16 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 	for (options = VPSC_NORESERV;;) {
 		bool phys_range_exists = false;
 
+		/*
+		 * One successful run usually satisfies the request, so with
+		 * the windowed scan first look for only as many runs as are
+		 * needed and look for the full set only if those fail.
+		 */
+		snruns = nruns;
+		if (wpages != 0 && vm_page_reclaim_scan_lazy != 0)
+			snruns = imin(nruns, howmany(min_reclaim, npages));
+rescan:
+		lazy = false;
 		cur = cursor != NULL ? *cursor : 0;
 		if (wpages != 0 && cur > low && cur < high) {
 			/*
@@ -3710,15 +3733,15 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 			chigh = MIN(high, cur + ptoa(npages - 1));
 			wcount = vm_page_scan_contig_topdown(npages, domain,
 			    low, chigh, alignment, boundary, options, wpages,
-			    m_runs, m_runs + nruns, nruns);
-			if (wcount != -2 && wcount < nruns) {
+			    m_runs, m_runs + nruns, snruns);
+			if (wcount != -2 && wcount < snruns) {
 				int below = wcount < 0 ? 0 : wcount, above;
 
 				counter_u64_add(reclaim_scan_wrap, 1);
 				above = vm_page_scan_contig_topdown(npages,
 				    domain, cur, high, alignment, boundary,
 				    options, wpages, m_runs + below,
-				    m_runs + nruns, nruns - below);
+				    m_runs + nruns, snruns - below);
 				if (above == -2)
 					wcount = -2;
 				else if (above >= 0)
@@ -3731,7 +3754,7 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 		} else if (wpages != 0) {
 			wcount = vm_page_scan_contig_topdown(npages, domain,
 			    low, high, alignment, boundary, options, wpages,
-			    m_runs, m_runs + nruns, nruns);
+			    m_runs, m_runs + nruns, snruns);
 		}
 		if (wpages != 0) {
 			if (wcount == -1) {
@@ -3740,6 +3763,8 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 			}
 			if (wcount >= 0) {
 				count = wcount;
+				/* Found as many as asked for: more may exist. */
+				lazy = snruns < nruns && wcount == snruns;
 				goto reclaim;
 			}
 			/* Too many segments: fall back to the full scan. */
@@ -3791,6 +3816,16 @@ reclaim:
 					goto done;
 				}
 			}
+		}
+
+		/*
+		 * The lazy scan's runs fell short: scan again for the full set
+		 * of runs under the same restrictions.
+		 */
+		if (lazy) {
+			counter_u64_add(reclaim_scan_lazy_rescan, 1);
+			snruns = nruns;
+			goto rescan;
 		}
 
 		/*
