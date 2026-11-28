@@ -140,21 +140,27 @@ SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, queue_ops,
     CTLFLAG_RD, &queue_ops,
     "Number of batched queue operations");
 
-static int vm_page_reclaim_fastalloc = 1;
-SYSCTL_INT(_vm, OID_AUTO, reclaim_fastalloc, CTLFLAG_RWTUN,
-    &vm_page_reclaim_fastalloc, 0,
-    "Take replacement pages for contiguous reclamation from the O(1) "
-    "page allocator before the range-constrained search");
+#define	RECLAIM_BATCH_MAX	64
+static int vm_page_reclaim_batch = 32;
+SYSCTL_INT(_vm, OID_AUTO, reclaim_batch, CTLFLAG_RWTUN,
+    &vm_page_reclaim_batch, 0,
+    "Replacement pages for contiguous reclamation taken per walk of the "
+    "free queues (0: one range-constrained allocation per page, max 64)");
 
-static COUNTER_U64_DEFINE_EARLY(reclaim_fast_ok);
-SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_fast_ok,
-    CTLFLAG_RD, &reclaim_fast_ok,
-    "Relocation targets taken from the O(1) page allocator");
+static COUNTER_U64_DEFINE_EARLY(reclaim_batch_refill);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_batch_refill,
+    CTLFLAG_RD, &reclaim_batch_refill,
+    "Walks of the free queues for batched relocation targets");
 
-static COUNTER_U64_DEFINE_EARLY(reclaim_fast_spare);
-SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_fast_spare,
-    CTLFLAG_RD, &reclaim_fast_spare,
-    "O(1) relocation targets rejected for their address");
+static COUNTER_U64_DEFINE_EARLY(reclaim_batch_used);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_batch_used,
+    CTLFLAG_RD, &reclaim_batch_used,
+    "Relocation targets taken from a batch");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_batch_unused);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_batch_unused,
+    CTLFLAG_RD, &reclaim_batch_unused,
+    "Batched relocation targets returned unused");
 
 static COUNTER_U64_DEFINE_EARLY(reclaim_slow);
 SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_slow,
@@ -3010,6 +3016,45 @@ retry:
 }
 
 /*
+ *	vm_page_reclaim_targets:
+ *
+ *	Allocate up to "n" free pages within [low, high) as replacement pages
+ *	for vm_page_reclaim_run(), with one walk of the free queues.  The
+ *	pages are initialized as by vm_page_alloc_noobj_contig().  Returns the
+ *	number of pages stored in ma[].
+ */
+static int
+vm_page_reclaim_targets(int domain, int req, vm_paddr_t low, vm_paddr_t high,
+    vm_page_t ma[], int n)
+{
+	struct vm_domain *vmd;
+	vm_page_t m;
+	int got, i;
+
+	vmd = VM_DOMAIN(domain);
+	if (n <= 0 || !vm_domain_allocate(vmd, req, n))
+		return (0);
+	vm_domain_free_lock(vmd);
+	got = vm_phys_alloc_npages_range(domain, n, low, high, ma);
+	vm_domain_free_unlock(vmd);
+	if (got < n)
+		vm_domain_freecnt_inc(vmd, n - got);
+	for (i = 0; i < got; i++) {
+		m = ma[i];
+		vm_page_dequeue(m);
+		vm_page_alloc_check(m);
+		m->pindex = 0xdeadc0dedeadc0de;
+		m->a.flags = 0;
+		m->flags &= PG_ZERO;
+		m->busy_lock = VPB_UNBUSIED;
+		m->a.act_count = 0;
+		m->oflags = VPO_UNMANAGED;
+		m->pool = VM_FREEPOOL_DIRECT;
+	}
+	return (got);
+}
+
+/*
  *	vm_page_reclaim_run:
  *
  *	Try to relocate each of the allocated virtual pages within the
@@ -3031,17 +3076,20 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
     vm_paddr_t high)
 {
 	struct vm_domain *vmd;
-	struct spglist free, spare;
+	struct spglist free;
 	vm_object_t object;
 	vm_paddr_t pa;
-	vm_page_t m, m_end, m_new;
-	int error, order, req, tries;
+	vm_page_t m, m_end, m_new, tgt[RECLAIM_BATCH_MAX];
+	int error, itgt, nbatch, ntgt, order, req;
+	bool tgt_dry;
 
 	KASSERT((req_class & VM_ALLOC_CLASS_MASK) == req_class,
 	    ("req_class is not an allocation class"));
 	SLIST_INIT(&free);
-	SLIST_INIT(&spare);
 	error = 0;
+	itgt = ntgt = 0;
+	tgt_dry = false;
+	nbatch = imin(vm_page_reclaim_batch, RECLAIM_BATCH_MAX);
 	m = m_run;
 	m_end = m_run + npages;
 	for (; error == 0 && m < m_end; m++) {
@@ -3095,39 +3143,49 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 						req |= VM_ALLOC_NODUMP;
 					/*
 					 * For one page, the range-constrained
-					 * allocator walks the free lists
-					 * linearly under the free lock, which
-					 * on fragmented memory costs far more
-					 * than the copy.  Try the O(1)
-					 * allocator first and accept its page
-					 * if it lies above "high" or below
-					 * "m_run"; hold on to any other page
-					 * until the run is done, so that it
-					 * cannot be handed out again here.
+					 * allocator walks the free queues
+					 * from their heads under the free
+					 * lock until it meets a page in range,
+					 * which on fragmented memory costs far
+					 * more than the copy.  Take the
+					 * targets in batches, one walk each,
+					 * in the same order of preference.
 					 */
-					m_new = NULL;
-					for (tries = 0; vm_page_reclaim_fastalloc &&
-					    tries < 4; tries++) {
-						m_new =
-						    vm_page_alloc_noobj_domain(
-						    domain, req);
-						if (m_new == NULL)
-							break;
-						pa = VM_PAGE_TO_PHYS(m_new);
-						if (pa >= high ||
-						    pa < VM_PAGE_TO_PHYS(m_run)) {
-							counter_u64_add(
-							    reclaim_fast_ok, 1);
-							break;
-						}
+					if (itgt == ntgt && nbatch > 0 &&
+					    !tgt_dry) {
+						itgt = ntgt = 0;
+						if (trunc_page(high) !=
+						    ~(vm_paddr_t)PAGE_MASK)
+							ntgt =
+							    vm_page_reclaim_targets(
+							    domain, req_class,
+							    round_page(high),
+							    ~(vm_paddr_t)0, tgt,
+							    imin(nbatch,
+							    m_end - m));
+						if (ntgt == 0)
+							ntgt =
+							    vm_page_reclaim_targets(
+							    domain, req_class,
+							    0,
+							    VM_PAGE_TO_PHYS(m_run),
+							    tgt, imin(nbatch,
+							    m_end - m));
 						counter_u64_add(
-						    reclaim_fast_spare, 1);
-						SLIST_INSERT_HEAD(&spare, m_new,
-						    plinks.s.ss);
-						m_new = NULL;
+						    reclaim_batch_refill, 1);
+						if (ntgt == 0)
+							tgt_dry = true;
 					}
-					if (m_new != NULL)
+					if (itgt < ntgt) {
+						m_new = tgt[itgt++];
+						if ((req & VM_ALLOC_NODUMP) !=
+						    0)
+							m_new->flags |=
+							    PG_NODUMP;
+						counter_u64_add(
+						    reclaim_batch_used, 1);
 						goto got_new;
+					}
 					counter_u64_add(reclaim_slow, 1);
 					if (trunc_page(high) !=
 					    ~(vm_paddr_t)PAGE_MASK) {
@@ -3234,30 +3292,17 @@ unlock:
 				order = 0;
 #endif
 			vm_domain_free_unlock(vmd);
-			if (order == VM_NFREEORDER) {
-				vm_page_t s;
-
-				/*
-				 * A page held as a rejected O(1) target is
-				 * free for the purpose of this run.
-				 */
-				SLIST_FOREACH(s, &spare, plinks.s.ss) {
-					if (s == m) {
-						order = 0;
-						break;
-					}
-				}
-				if (order == VM_NFREEORDER)
-					error = EINVAL;
-			}
+			if (order == VM_NFREEORDER)
+				error = EINVAL;
 		}
 	}
 	/*
-	 * Rejected O(1) targets go back to the buddy queues, not to a per-CPU
-	 * cache, so that the pages inside "m_run" can coalesce.
+	 * Unused batched targets go back to the buddy queues.
 	 */
-	while ((m = SLIST_FIRST(&spare)) != NULL) {
-		SLIST_REMOVE_HEAD(&spare, plinks.s.ss);
+	if (itgt < ntgt)
+		counter_u64_add(reclaim_batch_unused, ntgt - itgt);
+	while (itgt < ntgt) {
+		m = tgt[itgt++];
 		if (vm_page_free_prep(m))
 			SLIST_INSERT_HEAD(&free, m, plinks.s.ss);
 	}
