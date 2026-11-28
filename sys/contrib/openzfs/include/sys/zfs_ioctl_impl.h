@@ -75,6 +75,12 @@ uint64_t zfs_max_nvlist_src_size_os(void);
 void zfs_ioctl_update_mount_cache(const char *dsname);
 void zfs_ioctl_init_os(void);
 
+#ifdef __FreeBSD__
+int zfs_jail_vdev_check(nvlist_t *);
+int zfs_jail_pool_claim(const char *);
+void zfs_jail_pool_release(const char *);
+#endif
+
 boolean_t zfs_vfs_held(zfsvfs_t *);
 int zfs_vfs_ref(zfsvfs_t **);
 void zfs_vfs_rele(zfsvfs_t *);
