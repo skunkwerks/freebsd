@@ -429,6 +429,8 @@
         ..
         libexecinfo
         ..
+        libfetch
+        ..
         libkvm
         ..
         libmd

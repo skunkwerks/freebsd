@@ -24,6 +24,9 @@ CFLAGS+=	-DFTP_COMBINE_CWDS
 
 SHLIB_MAJOR=    6
 
+HAS_TESTS=
+SUBDIR.${MK_TESTS}+=	tests
+
 ftperr.h: ftp.errors ${.CURDIR}/Makefile
 	@echo "static struct fetcherr ftp_errlist[] = {" > ${.TARGET}
 	@cat ${.CURDIR}/ftp.errors \
