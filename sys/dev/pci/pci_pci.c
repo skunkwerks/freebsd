@@ -1772,6 +1772,13 @@ pcib_alloc_new_window(struct pcib_softc *sc, struct pcib_window *w, int type,
 	end |= wmask;
 	count = roundup2(count, (rman_res_t)1 << w->step);
 	rid = w->reg;
+
+	/*
+	 * The flags are those of the child's request.  The window belongs
+	 * to the bridge alone, and rman_adjust_resource() refuses to resize
+	 * a shareable resource, so a shareable window could never be grown.
+	 */
+	flags &= ~RF_SHAREABLE;
 	res = bus_alloc_resource(sc->dev, type, &rid, start, end, count,
 	    flags | RF_ACTIVE | RF_UNMAPPED);
 	if (res == NULL)
