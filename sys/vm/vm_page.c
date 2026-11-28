@@ -197,6 +197,23 @@ SYSCTL_INT(_vm, OID_AUTO, reclaim_target_above, CTLFLAG_RWTUN,
     "With windowed (top-down) reclamation, take batched relocation targets "
     "from above the run before below it");
 
+static int vm_page_reclaim_walk_skip = 16;
+SYSCTL_INT(_vm, OID_AUTO, reclaim_walk_skip, CTLFLAG_RWTUN,
+    &vm_page_reclaim_walk_skip, 0,
+    "Batched relocation targets: first try every range passing over at most "
+    "this many out-of-range blocks per free list, and walk the free lists in "
+    "full only if that finds nothing (0: always walk in full)");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_walk_short);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_walk_short,
+    CTLFLAG_RD, &reclaim_walk_short,
+    "Batched relocation target refills satisfied by a bounded walk");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_walk_full);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_walk_full,
+    CTLFLAG_RD, &reclaim_walk_full,
+    "Batched relocation target refills that needed a full walk");
+
 static COUNTER_U64_DEFINE_EARLY(reclaim_scan_wrap);
 SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_wrap,
     CTLFLAG_RD, &reclaim_scan_wrap,
@@ -3062,12 +3079,13 @@ retry:
  *
  *	Allocate up to "n" free pages within [low, high) as replacement pages
  *	for vm_page_reclaim_run(), with one walk of the free queues.  The
- *	pages are initialized as by vm_page_alloc_noobj_contig().  Returns the
+ *	pages are initialized as by vm_page_alloc_noobj_contig().  "maxskip"
+ *	bounds the walk as for vm_phys_alloc_npages_range().  Returns the
  *	number of pages stored in ma[].
  */
 static int
 vm_page_reclaim_targets(int domain, int req, vm_paddr_t low, vm_paddr_t high,
-    vm_page_t ma[], int n)
+    int maxskip, vm_page_t ma[], int n)
 {
 	struct vm_domain *vmd;
 	vm_page_t m;
@@ -3077,7 +3095,7 @@ vm_page_reclaim_targets(int domain, int req, vm_paddr_t low, vm_paddr_t high,
 	if (n <= 0 || !vm_domain_allocate(vmd, req, n))
 		return (0);
 	vm_domain_free_lock(vmd);
-	got = vm_phys_alloc_npages_range(domain, n, low, high, ma);
+	got = vm_phys_alloc_npages_range(domain, n, low, high, maxskip, ma);
 	vm_domain_free_unlock(vmd);
 	if (got < n)
 		vm_domain_freecnt_inc(vmd, n - got);
@@ -3123,7 +3141,8 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 	vm_paddr_t pa;
 	vm_page_t m, m_end, m_new, tgt[RECLAIM_BATCH_MAX];
 	vm_paddr_t tgt_hi, tgt_lo;
-	int error, itgt, nbatch, ntgt, order, req, tgt_range;
+	int error, itgt, maxskip, nbatch, ntgt, order, pass, r, req,
+	    tgt_range;
 	bool tgt_above;
 
 	KASSERT((req_class & VM_ALLOC_CLASS_MASK) == req_class,
@@ -3142,6 +3161,7 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 	tgt_above = vm_page_reclaim_target_above != 0 &&
 	    vm_page_reclaim_scan_window > 0;
 	nbatch = imin(vm_page_reclaim_batch, RECLAIM_BATCH_MAX);
+	maxskip = vm_page_reclaim_walk_skip;
 	m = m_run;
 	m_end = m_run + npages;
 	for (; error == 0 && m < m_end; m++) {
@@ -3215,13 +3235,27 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 						 * is not walked again for this
 						 * run.
 						 */
+						/*
+						 * Pass 0 walks each range with
+						 * a bounded number of skipped
+						 * blocks per free list, so the
+						 * range with free pages close
+						 * to the list heads wins
+						 * cheaply; pass 1 walks in
+						 * full and retires ranges that
+						 * yield nothing.
+						 */
 						itgt = ntgt = 0;
-						for (; tgt_range < 3;
-						    tgt_range++) {
+						for (pass = maxskip > 0 ? 0 : 1;
+						    pass < 2 && ntgt == 0;
+						    pass++)
+						for (r = tgt_range; r < 3;
+						    r++) {
+							if (pass == 1)
+								tgt_range = r;
 							switch (tgt_above &&
-							    tgt_range != 0 ?
-							    3 - tgt_range :
-							    tgt_range) {
+							    r != 0 ?
+							    3 - r : r) {
 							case 0:
 								tgt_lo =
 								    round_page(
@@ -3246,14 +3280,24 @@ vm_page_reclaim_run(int req_class, int domain, u_long npages, vm_page_t m_run,
 							ntgt =
 							    vm_page_reclaim_targets(
 							    domain, req_class,
-							    tgt_lo, tgt_hi, tgt,
+							    tgt_lo, tgt_hi,
+							    pass == 0 ? maxskip :
+							    0, tgt,
 							    imin(nbatch,
 							    m_end - m));
 							counter_u64_add(
 							    reclaim_batch_refill,
 							    1);
-							if (ntgt > 0)
+							if (ntgt > 0) {
+								counter_u64_add(
+								    pass == 0 ?
+								    reclaim_walk_short :
+								    reclaim_walk_full,
+								    1);
 								break;
+							}
+							if (pass == 1)
+								tgt_range = r + 1;
 						}
 					}
 					if (itgt < ntgt) {
