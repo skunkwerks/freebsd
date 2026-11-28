@@ -148,6 +148,8 @@ libbe_init(const char *root)
 	if (zpool_get_prop(lbh->active_phandle, ZPOOL_PROP_BOOTFS, lbh->bootfs,
 	    sizeof(lbh->bootfs), NULL, true) != 0)
 		goto err;
+	if (strcmp(lbh->bootfs, "-") == 0)
+		lbh->bootfs[0] = '\0';
 
 	if (zpool_get_prop(lbh->active_phandle, ZPOOL_PROP_ALTROOT,
 	    altroot, sizeof(altroot), NULL, true) == 0 &&
@@ -1350,7 +1352,7 @@ be_activate(libbe_handle_t *lbh, const char *bootenv, bool temporary)
 		return (lzbe_set_boot_device(
 		    zpool_get_name(lbh->active_phandle), lzbe_add, be_path));
 	} else {
-		if (strncmp(lbh->bootfs, "-", 1) != 0 &&
+		if (*lbh->bootfs != '\0' &&
 		    be_deactivate(lbh, lbh->bootfs, false) != 0)
 			return (-1);
 
