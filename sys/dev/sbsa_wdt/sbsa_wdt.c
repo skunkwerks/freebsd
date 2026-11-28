@@ -27,6 +27,9 @@
 #include <sys/bus.h>
 #include <sys/eventhandler.h>
 #include <sys/kernel.h>
+#include <sys/callout.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
 #include <sys/module.h>
 #include <sys/rman.h>
 #include <sys/sysctl.h>
@@ -94,6 +97,13 @@ struct sbsa_wdt_softc {
 	eventhandler_tag	 sc_evtag;
 	uint32_t		 sc_clk;	/* counter frequency (Hz) */
 	int			 sc_armed;
+	/* Bootstrap petting until userspace takes over (see below). */
+	struct callout		 sc_boot_ch;
+	struct mtx		 sc_boot_mtx;
+	bool			 sc_boot_active;
+	bool			 sc_boot_handoff_reported;
+	uint64_t		 sc_boot_ticks;
+	uint64_t		 sc_last_timeout_ns;
 };
 
 static device_identify_t sbsa_wdt_identify;
@@ -108,13 +118,13 @@ static int sbsa_wdt_filter(void *arg);
 SYSCTL_NODE(_dev, OID_AUTO, sbsa_wdt, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "ARM SBSA Generic Watchdog");
 
-static bool sbsa_wdt_panic_first = true;
-SYSCTL_BOOL(_dev_sbsa_wdt, OID_AUTO, panic_first, CTLFLAG_RW | CTLFLAG_MPSAFE,
-    &sbsa_wdt_panic_first, 0,
+static int sbsa_wdt_panic_first = 1;
+SYSCTL_INT(_dev_sbsa_wdt, OID_AUTO, panic_first,
+    CTLFLAG_RWTUN | CTLFLAG_MPSAFE, &sbsa_wdt_panic_first, 0,
     "Panic on the WS0 pre-timeout interrupt instead of silently resetting");
 
-static bool sbsa_wdt_debug = false;
-SYSCTL_BOOL(_dev_sbsa_wdt, OID_AUTO, debug, CTLFLAG_RW | CTLFLAG_MPSAFE,
+static int sbsa_wdt_debug = 0;
+SYSCTL_INT(_dev_sbsa_wdt, OID_AUTO, debug, CTLFLAG_RWTUN | CTLFLAG_MPSAFE,
     &sbsa_wdt_debug, 0, "Enable debugging output");
 
 static inline uint32_t
@@ -264,6 +274,87 @@ sbsa_wdt_stop(struct sbsa_wdt_softc *sc)
 	sbsa_wdt_wr4(sc, SBSA_GWDT_WCS, 0);
 }
 
+/*
+ * Between attach and the first userspace WDIOCPATPAT, nothing pets the
+ * watchdog: the driver refreshes once in sbsa_wdt_start(), and the only other
+ * refresher is a watchdog(9) caller, which on FreeBSD means watchdogd(8)
+ * starting late in rc.  Anything that blocks the serial rc path for longer
+ * than the armed timeout resets the machine during boot, before any daemon
+ * that could log it is running.
+ *
+ * So the driver keeps the watchdog fed itself for that window and stops the
+ * moment userspace arms it.  The handoff is one-way: once watchdogd has pet
+ * the watchdog, the driver never pets it again, so a wedged kernel after boot
+ * is still caught.  The cost is that a hang during the bootstrap window is
+ * not caught -- that is the trade, and it is far cheaper than a remote site
+ * visit caused by a slow boot.
+ */
+static void
+sbsa_wdt_boot_pet(void *arg)
+{
+	struct sbsa_wdt_softc *sc = arg;
+
+	/*
+	 * This callout is bound to sc_boot_mtx via callout_init_mtx(), so the
+	 * callout subsystem already holds sc_boot_mtx when it invokes us.
+	 * Re-acquiring it here would recurse on a non-recursive spin mutex.
+	 */
+	if (sc->sc_boot_active) {
+		sbsa_wdt_refresh(sc);
+		callout_reset_sbt(&sc->sc_boot_ch, sc->sc_boot_ticks, 0,
+		    sbsa_wdt_boot_pet, sc, C_PREL(1));
+	}
+}
+
+static void
+sbsa_wdt_boot_start(struct sbsa_wdt_softc *sc, uint64_t ticks)
+{
+	struct callout *c;
+	struct mtx *m;
+
+	c = &sc->sc_boot_ch;
+	m = &sc->sc_boot_mtx;
+	mtx_init(m, "sbsa_wdt boot", NULL, MTX_SPIN);
+	callout_init_mtx(c, m, 0);
+	sc->sc_boot_ticks = ticks;
+
+	mtx_lock_spin(m);
+	sc->sc_boot_active = true;
+	callout_reset_sbt(c, ticks, 0, sbsa_wdt_boot_pet, sc, 0);
+	mtx_unlock_spin(m);
+}
+
+/* Called on the first userspace pet; the driver stops feeding it for good. */
+static void
+sbsa_wdt_boot_stop(struct sbsa_wdt_softc *sc)
+{
+	struct callout *c;
+	struct mtx *m;
+
+	c = &sc->sc_boot_ch;
+	m = &sc->sc_boot_mtx;
+
+	mtx_lock_spin(m);
+	if (sc->sc_boot_active) {
+		sc->sc_boot_active = false;
+		callout_stop(c);
+	}
+	mtx_unlock_spin(m);
+	callout_drain(c);
+
+	/*
+	 * Only report the handoff once.  watchdogd pets via WDIOCPATPAT every
+	 * -s seconds, so sbsa_wdt_event() calls this on every pet; logging here
+	 * unconditionally would spam "userspace took over" every tick.
+	 */
+	if (sc->sc_boot_handoff_reported == false) {
+		sc->sc_boot_handoff_reported = true;
+		if (sbsa_wdt_debug)
+			device_printf(sc->sc_dev,
+			    "userspace took over the watchdog\n");
+	}
+}
+
 static void
 sbsa_wdt_event(void *arg, u_int cmd, int *error)
 {
@@ -294,10 +385,20 @@ sbsa_wdt_event(void *arg, u_int cmd, int *error)
 	sc->sc_armed = 1;
 	*error = 0;
 
-	if (sbsa_wdt_debug)
+	/* Userspace is petting now; the bootstrap callout is no longer needed. */
+	sbsa_wdt_boot_stop(sc);
+
+	/*
+	 * Only report a (re-)arm when the timeout actually changes.  watchdogd
+	 * sends a plain WDIOCPATPAT (active bit, no interval) every -s seconds;
+	 * logging "armed" on every pet would spam the same way the handoff did.
+	 */
+	if (sbsa_wdt_debug && sc->sc_last_timeout_ns != timeout_ns) {
+		sc->sc_last_timeout_ns = timeout_ns;
 		device_printf(sc->sc_dev, "armed %ju s (%ju ticks) @ %u Hz\n",
 		    (uintmax_t)(timeout_ns / 1000000000ULL), (uintmax_t)ticks,
 		    sc->sc_clk);
+	}
 }
 
 static int
@@ -477,6 +578,14 @@ sbsa_wdt_attach(device_t dev)
 	sbsa_wdt_start(sc);
 	sc->sc_armed = 1;
 
+	/*
+	 * Keep it fed ourselves until userspace arms it: pet at one third of
+	 * the programmed timeout, which is the same 3:1 margin watchdogd and
+	 * the hardware both assume.
+	 */
+	sbsa_wdt_boot_start(sc,
+	    (uint64_t)(SBSA_WDT_DEFAULT_TIMEOUT / 3) * sc->sc_clk);
+
 	sc->sc_evtag = EVENTHANDLER_REGISTER(watchdog_list, sbsa_wdt_event, sc,
 	    0);
 	sbsa_wdt_sc = sc;
@@ -496,6 +605,7 @@ sbsa_wdt_detach(device_t dev)
 {
 	struct sbsa_wdt_softc *sc = device_get_softc(dev);
 
+	sbsa_wdt_boot_stop(sc);
 	if (sc->sc_evtag != NULL) {
 		EVENTHANDLER_DEREGISTER(watchdog_list, sc->sc_evtag);
 		sc->sc_evtag = NULL;
