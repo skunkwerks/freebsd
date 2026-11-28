@@ -9,8 +9,9 @@ by `Makefile.dgx` at the top of this branch (`feature/dgx-spark`):
 The default target needs no root and installs nothing. All work files go to
 `tools/tools/dgx/work/` (ignored by git).
 
-State on 2026-11-24: the GPU boots, sets a display mode and runs llama.cpp through Vulkan
-(Llama-3.2-3B Q4_K_M: about 85 tokens/s). CUDA does not work yet (no `nvidia-uvm`).
+State on 2026-11-25: the GPU boots, sets a display mode and runs llama.cpp through Vulkan
+(Llama-3.2-3B Q4_K_M: about 85 tokens/s) and through CUDA with the separate `uvm-bsd`
+`nvidia-uvm.ko` loaded by hand (Qwen3.8-Flash-Next UD-IQ4_XS, 87 GiB: about 32 tokens/s).
 
 ## What comes from where
 
@@ -64,9 +65,14 @@ rather than fetched again), `check`, `status`, and `load` with everything alread
 Only dry-run (`make -n`): `be`, `arm`. `bench`, `serve` and `bars` were run by hand with
 the same commands, not through the Makefile.
 
-The modules the port builds have not been booted. `gb10smmu.ko`, the firmware module and the
-two Linux bridge modules are byte-identical to the tested set; `nvidia.ko`, `nvidia-modeset.ko`,
-`nvidia-drm.ko`, `drm.ko` and `dmabuf.ko` are rebuilds of the same sources.
+The modules the port builds were booted on 2026-11-25 (driver repository `1c32b5c`): `load`
+and `check` pass, and CUDA allocations of 8, 61.5 and 110 GiB are freed completely.
+
+`leak/` holds what found the driver's memory leak (allocations of 4 GiB or more were never
+freed; fixed in the driver repository): `nvleak.d` (DTrace accounting of the driver's page
+allocations), `leaktrace.sh` (runs a command under it and records `vmstat -m` around it) and
+`cuda_bigalloc.c` (one large `cuMemAlloc`; a Linux arm64 program, built by hand against the
+Ubuntu root and not by the Makefile).
 
 Known gaps: a base boot environment without `nvrm-info` gets it copied in by `be`, which is
 untested; the WITNESS lock order reversal per Linux process is still reported; the model
