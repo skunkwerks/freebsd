@@ -167,6 +167,23 @@ SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_slow,
     CTLFLAG_RD, &reclaim_slow,
     "Relocation targets taken from the range-constrained search");
 
+static int vm_page_reclaim_scan_window = 1024;
+SYSCTL_INT(_vm, OID_AUTO, reclaim_scan_window, CTLFLAG_RWTUN,
+    &vm_page_reclaim_scan_window, 0,
+    "Contiguous reclamation scans physical memory top-down in windows of "
+    "this many MiB and stops once enough runs are found (0: scan the whole "
+    "range every time)");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_scan_windows);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_windows,
+    CTLFLAG_RD, &reclaim_scan_windows,
+    "Windows scanned by contiguous reclamation");
+
+static COUNTER_U64_DEFINE_EARLY(reclaim_scan_early);
+SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, reclaim_scan_early,
+    CTLFLAG_RD, &reclaim_scan_early,
+    "Windowed reclamation scans that stopped before the bottom of the range");
+
 static COUNTER_U64_DEFINE_EARLY(queue_nops);
 SYSCTL_COUNTER_U64(_vm_stats_page, OID_AUTO, queue_nops,
     CTLFLAG_RD, &queue_nops,
@@ -3356,6 +3373,84 @@ unlock:
 
 #define	MIN_RECLAIM	8
 
+#define	RECLAIM_MAXSEGS	16
+
+/*
+ * Find up to "nruns" runs like the full scan in
+ * vm_page_reclaim_contig_domain_ext(), but walk [low, high) from the top in
+ * windows of "wpages" pages and stop as soon as "nruns" runs are known.  The
+ * full scan keeps only the highest "nruns" runs anyway, so in the common case
+ * the result is the same while most of physical memory is never visited.
+ * The runs are stored in ascending order in m_runs[0 .. return value).
+ * "tmp" must have room for "nruns" entries.  Returns -1 if no physical
+ * memory of the domain intersects [low, high).
+ */
+static int
+vm_page_scan_contig_topdown(u_long npages, int domain, vm_paddr_t low,
+    vm_paddr_t high, u_long alignment, vm_paddr_t boundary, int options,
+    u_long wpages, vm_page_t *m_runs, vm_page_t *tmp, int nruns)
+{
+	vm_page_t sb[RECLAIM_MAXSEGS][2], bounds[2], limit, m_run, ws, we;
+	int i, j, k, nsegs, segind, total, wcount;
+	bool early;
+
+	nsegs = 0;
+	segind = vm_phys_lookup_segind(low);
+	while ((segind = vm_phys_find_range(bounds, segind, domain, npages,
+	    low, high)) != -1) {
+		if (nsegs == RECLAIM_MAXSEGS)
+			return (-2);
+		sb[nsegs][0] = bounds[0];
+		sb[nsegs][1] = bounds[1];
+		nsegs++;
+		segind++;
+	}
+	if (nsegs == 0)
+		return (-1);
+
+	/* tmp[0 .. total) collects runs in descending order. */
+	total = 0;
+	ws = NULL;
+	early = false;
+	for (i = nsegs - 1; i >= 0 && total < nruns; i--) {
+		limit = sb[i][1];
+		for (we = sb[i][1]; we > sb[i][0] && total < nruns; we = ws) {
+			ws = (u_long)(we - sb[i][0]) > wpages ? we - wpages :
+			    sb[i][0];
+			counter_u64_add(reclaim_scan_windows, 1);
+			/*
+			 * Runs must start in [ws, we) but may extend up to
+			 * the lowest run already found above.
+			 */
+			bounds[0] = ws;
+			bounds[1] = (u_long)(limit - we) > npages - 1 ?
+			    we + npages - 1 : limit;
+			wcount = 0;
+			while ((m_run = vm_page_scan_contig(npages, bounds[0],
+			    bounds[1], alignment, boundary, options)) != NULL &&
+			    m_run < we) {
+				bounds[0] = m_run + npages;
+				m_runs[RUN_INDEX(wcount, nruns)] = m_run;
+				wcount++;
+			}
+			/* Take this window's highest runs, highest first. */
+			k = imin(wcount, nruns);
+			for (j = 1; j <= k && total < nruns; j++) {
+				tmp[total++] = m_runs[RUN_INDEX(wcount - j,
+				    nruns)];
+				limit = tmp[total - 1];
+			}
+		}
+		if (total == nruns && (ws > sb[i][0] || i > 0))
+			early = true;
+	}
+	if (early)
+		counter_u64_add(reclaim_scan_early, 1);
+	for (j = 0; j < total; j++)
+		m_runs[j] = tmp[total - 1 - j];
+	return (total);
+}
+
 /*
  *	vm_page_reclaim_contig:
  *
@@ -3387,10 +3482,10 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
     int desired_runs)
 {
 	struct vm_domain *vmd;
-	vm_page_t bounds[2], m_run, _m_runs[NRUNS], *m_runs;
-	u_long count, minalign, reclaimed;
+	vm_page_t bounds[2], m_run, _m_runs[2 * NRUNS], *m_runs;
+	u_long count, minalign, reclaimed, wpages;
 	int error, i, min_reclaim, nruns, options, req_class;
-	int segind, start_segind;
+	int segind, start_segind, wcount;
 	int ret;
 
 	KASSERT(npages > 0, ("npages is 0"));
@@ -3405,7 +3500,7 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 	 * behavior of just reclaiming MIN_RECLAIM pages.
 	 */
 	if (desired_runs > 1)
-		m_runs = malloc((NRUNS + desired_runs) * sizeof(*m_runs),
+		m_runs = malloc(2 * (NRUNS + desired_runs) * sizeof(*m_runs),
 		    M_TEMP, M_NOWAIT);
 	else
 		m_runs = NULL;
@@ -3454,8 +3549,27 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 	 * Scan up to three times, relaxing the restrictions ("options") on
 	 * the reclamation of reservations and superpages each time.
 	 */
+	wpages = vm_page_reclaim_scan_window > 0 ?
+	    atop((vm_paddr_t)vm_page_reclaim_scan_window << 20) : 0;
+	if (wpages != 0 && wpages < npages)
+		wpages = npages;
 	for (options = VPSC_NORESERV;;) {
 		bool phys_range_exists = false;
+
+		if (wpages != 0) {
+			wcount = vm_page_scan_contig_topdown(npages, domain,
+			    low, high, alignment, boundary, options, wpages,
+			    m_runs, m_runs + nruns, nruns);
+			if (wcount == -1) {
+				ret = ERANGE;
+				goto done;
+			}
+			if (wcount >= 0) {
+				count = wcount;
+				goto reclaim;
+			}
+			/* Too many segments: fall back to the full scan. */
+		}
 
 		/*
 		 * Find the highest runs that satisfy the given constraints
@@ -3480,6 +3594,7 @@ vm_page_reclaim_contig_domain_ext(int domain, int req, u_long npages,
 			goto done;
 		}
 
+reclaim:
 		/*
 		 * Reclaim the highest runs in LIFO (descending) order until
 		 * the number of reclaimed pages, "reclaimed", is at least
