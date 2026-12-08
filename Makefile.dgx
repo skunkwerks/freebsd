@@ -66,6 +66,7 @@ help:
 	@echo "  driver     fetch, build and stage the port x11/nvidia-kmod-gb10"
 	@echo "  helpers    build kmsprobe"
 	@echo "  userland   fetch nvidia-smi, the Linux Vulkan roots, llama.cpp, a test model"
+	@echo "  distfiles  tarballs of the private repos for LOCAL/dch/dgx (into ${DIST})"
 	@echo "Stage (root, into a new boot environment mounted at ${MNT}):"
 	@echo "  be BE=name [KERNEL=yes]   clone ${BASEBE}, install modules (and kernel)"
 	@echo "  arm BE=name               one-shot activate; then reboot by hand"
@@ -92,8 +93,13 @@ kernel:
 
 # The port fetches NVIDIA's package, open-gpu-kernel-modules, drm-kmod and
 # the driver repository, applies the GB10 patches and builds every module.
+# The driver and source distfiles are made from the local checkouts until
+# LOCAL/dch/dgx serves them.
 driver: deps
 	@mkdir -p ${WORK}
+	@d=$$(${PORTMAKE} -V DISTDIR); \
+	    test -f "$$d/$$(${PORTMAKE} -V GB10_DISTFILE)" && \
+	    test -f "$$d/$$(${PORTMAKE} -V DGXSRC_DISTFILE)" || ${PORTMAKE} _tarball
 	${PORTMAKE} stage
 	@for k in ${KOS}; do test -s ${STAGE}/boot/modules/$$k || { echo "missing $$k"; exit 1; }; done
 	@readelf -p .comment ${STAGE}/boot/modules/nvidia.ko | grep -q 'Linker: LLD' || \
@@ -117,6 +123,35 @@ userland: driver
 	test -s ${MODEL} || fetch -o ${MODEL} ${MODEL_URL}
 	@case ${MODEL} in *Llama-3.2-3B-Instruct-Q4_K_M.gguf) \
 	    test "$$(sha256 -q ${MODEL})" = ${MODEL_SHA} || { echo "bad model checksum"; exit 1; };; esac
+
+# ---- distfiles for the ports (LOCAL/dch/dgx on the distcache) ---------------
+# One tarball per private repository, <name>-<12 hex>.tar.gz with the top
+# directory <name>-<12 hex>/.  gzip -n, not git's own tar.gz, so the bytes do
+# not depend on the zlib git was built with; --mtime, as an archive of a
+# subtree is otherwise stamped with the current time.
+
+GB10_REPO?=	${HOME}/src/nvidia-gb10-freebsd
+GB10_COMMIT?=	3a93f854b8b3ad7b685b9e5894f6ff06a15340c6
+UVM_REPO?=	${HOME}/src/uvm-bsd
+UVM_COMMIT?=	4310d5b4b0c8020c71eac4dfbac531a025bcde2f
+# this tree: sys/ and include/ for the kernel modules, and the vLLM glue
+SRC_COMMIT?=	79de5be996dd8c96620775f8819e84aa74713658
+DGXLINUX_COMMIT?=	${SRC_COMMIT}
+DIST=		${WORK}/distfiles
+
+distfiles:
+	@mkdir -p ${DIST}
+	@set -e; mk() { r=$$1 n=$$2 c=$$3 t=$$4; shift 4; s=$$(echo $$c | cut -c1-12); \
+	    git -C $$r cat-file -e $$c^{commit}; \
+	    git -C $$r archive --format=tar --prefix=$$n-$$s/ \
+	    --mtime="$$(git -C $$r show -s --format=%cI $$c)" $$c$$t "$$@" | \
+	    gzip -n -9 > ${DIST}/$$n-$$s.tar.gz; \
+	    sha256 ${DIST}/$$n-$$s.tar.gz; }; \
+	mk ${GB10_REPO} nvidia-gb10-freebsd ${GB10_COMMIT} ""; \
+	mk ${UVM_REPO} uvm-bsd ${UVM_COMMIT} ""; \
+	mk ${.CURDIR} dgx-linux ${DGXLINUX_COMMIT} ":tools/tools/dgx/linux"; \
+	mk ${.CURDIR} dgx-src ${SRC_COMMIT} "" sys include
+	@echo "copy ${DIST}/*.tar.gz to LOCAL/dch/dgx/, then 'make makesum' in each port"
 
 # ---- stage into a new boot environment -------------------------------------
 
@@ -201,5 +236,5 @@ status:
 	@! kldstat -q -n gb10smmu.ko || { doas sysctl debug.gb10smmu.dump=1 >/dev/null; \
 	    doas dmesg -a | grep 'gb10smmu: events' | tail -1; }
 
-.PHONY: help all deps kernel driver helpers userland be-check be arm \
+.PHONY: help all deps kernel driver helpers userland distfiles be-check be arm \
 	load check bench serve bars status
