@@ -580,6 +580,12 @@ smmu_cmdq_enqueue_cmd(struct smmu_softc *sc, struct smmu_cmdq_entry *entry)
 	 */
 	wmb();
 
+	if (entry->opcode == CMD_SYNC)
+		sc->sync_cmds++;
+	else if (entry->opcode == CMD_TLBI_NH_VA ||
+	    entry->opcode == CMD_TLBI_NH_ASID)
+		sc->tlbi_cmds++;
+
 	/* Increment prod index. */
 	cmdq->lc.prod = smmu_q_inc_prod(cmdq);
 	bus_write_4(sc->res[0], cmdq->prod_off, cmdq->lc.prod);
@@ -1823,6 +1829,12 @@ smmu_add_sysctls(struct smmu_softc *sc)
 	    &sc->cmdq_abt, 0, "Command queue CERROR_ABT errors");
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "cmdq_atc", CTLFLAG_RD,
 	    &sc->cmdq_atc, 0, "Command queue CERROR_ATC_INV_SYNC errors");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "features", CTLFLAG_RD,
+	    &sc->features, 0, "SMMU_FEATURE_* bits (0x8000 range invalidation)");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "tlbi_cmds", CTLFLAG_RD,
+	    &sc->tlbi_cmds, 0, "TLBI_NH_VA/ASID commands queued");
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "sync_cmds", CTLFLAG_RD,
+	    &sc->sync_cmds, 0, "CMD_SYNC commands queued");
 }
 
 int
