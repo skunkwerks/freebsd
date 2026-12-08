@@ -110,9 +110,11 @@
 #include <dev/pci/pcivar.h>
 #include <dev/iommu/iommu.h>
 #include <arm64/iommu/iommu_pmap.h>
+#include <arm64/iommu/iommu_pte.h>
 
 #include <machine/bus.h>
 #include <machine/cpufunc.h>
+#include <machine/pte.h>
 
 #ifdef FDT
 #include <dev/fdt/fdt_common.h>
@@ -935,20 +937,23 @@ smmu_deinit_ste(struct smmu_softc *sc, int sid)
 	smmu_sync(sc);
 }
 
+/*
+ * Build a context descriptor for ASID asid whose TT0 walk starts at the
+ * level 0 table at ttb.
+ */
 static int
-smmu_init_cd(struct smmu_softc *sc, struct smmu_domain *domain)
+smmu_init_cd_ttb(struct smmu_softc *sc, uint16_t asid, vm_paddr_t ttb,
+    struct smmu_cd **cdp)
 {
 	vm_paddr_t paddr;
 	uint64_t *ptr;
 	uint64_t val;
 	vm_size_t size;
 	struct smmu_cd *cd;
-	struct smmu_pmap *p;
 
 	size = 1 * (CD_DWORDS << 3);
 
-	p = &domain->p;
-	cd = domain->cd = malloc(sizeof(struct smmu_cd),
+	cd = *cdp = malloc(sizeof(struct smmu_cd),
 	    M_SMMU, M_WAITOK | M_ZERO);
 
 	cd->vaddr = contigmalloc(size, M_SMMU,
@@ -971,14 +976,14 @@ smmu_init_cd(struct smmu_softc *sc, struct smmu_domain *domain)
 	val |= CD0_R;
 	val |= CD0_A;
 	val |= CD0_ASET;
-	val |= (uint64_t)domain->asid << CD0_ASID_S;
+	val |= (uint64_t)asid << CD0_ASID_S;
 	val |= CD0_TG0_4KB;
 	val |= CD0_EPD1; /* Disable TT1 */
 	val |= ((64 - sc->ias) << CD0_T0SZ_S);
 	val |= CD0_IPS_48BITS;
 
-	paddr = p->sp_l0_paddr & CD1_TTB0_M;
-	KASSERT(paddr == p->sp_l0_paddr, ("bad allocation 1"));
+	paddr = ttb & CD1_TTB0_M;
+	KASSERT(paddr == ttb, ("bad allocation 1"));
 
 	ptr[1] = paddr;
 	ptr[2] = 0;
@@ -992,6 +997,14 @@ smmu_init_cd(struct smmu_softc *sc, struct smmu_domain *domain)
 	cpu_dcache_wb_range(ptr, size);
 
 	return (0);
+}
+
+static int
+smmu_init_cd(struct smmu_softc *sc, struct smmu_domain *domain)
+{
+
+	return (smmu_init_cd_ttb(sc, domain->asid, domain->p.sp_l0_paddr,
+	    &domain->cd));
 }
 
 static int
@@ -1441,6 +1454,147 @@ smmu_setup_interrupts(struct smmu_softc *sc)
 	return (0);
 }
 
+#ifdef DEV_ACPI
+static int smmu_asid_alloc(struct smmu_softc *sc, int *new_asid);
+
+/*
+ * Identity domain for the stream IDs of IORT RMR nodes.  Firmware hands
+ * these devices physical addresses (GSP firmware regions on NVIDIA GB10,
+ * for example) and may keep them busy across the hand-over, so they need a
+ * translating STE that maps all memory 1:1 from the moment SMMUEN is set.
+ * A stage-1 STE (with EATS, so ATS translation requests are answered) and
+ * one CD whose tables map the first 512 GiB in 2 MiB blocks, all
+ * Device-nGnRnE as smmu_pmap_enter() maps DMA.  Shared by all RMR SIDs of
+ * the unit, never freed.
+ */
+static int
+smmu_identity_init(struct smmu_softc *sc)
+{
+	pd_entry_t *l0, *l1;
+	pt_entry_t *l2;
+	uint64_t attr;
+	int asid, error, i;
+
+	if (sc->ident_cd != NULL)
+		return (0);
+	if (sc->ias != 40)	/* The walk below starts at level 0. */
+		return (ENXIO);
+
+	error = smmu_asid_alloc(sc, &asid);
+	if (error != 0)
+		return (error);
+
+	l0 = contigmalloc(PAGE_SIZE, M_SMMU, M_WAITOK | M_ZERO, 0,
+	    (1ul << 48) - 1, PAGE_SIZE, 0);
+	l1 = contigmalloc(PAGE_SIZE, M_SMMU, M_WAITOK | M_ZERO, 0,
+	    (1ul << 48) - 1, PAGE_SIZE, 0);
+	l2 = contigmalloc(IOMMU_Ln_ENTRIES * PAGE_SIZE, M_SMMU,
+	    M_WAITOK | M_ZERO, 0, (1ul << 48) - 1, PAGE_SIZE, 0);
+	if (l0 == NULL || l1 == NULL || l2 == NULL)
+		return (ENOMEM);
+
+	attr = ATTR_AF | ATTR_SH(ATTR_SH_IS) |
+	    ATTR_S1_IDX(VM_MEMATTR_DEVICE) | ATTR_S1_XN |
+	    ATTR_S1_AP(ATTR_S1_AP_USER) | ATTR_S1_nG | IOMMU_L2_BLOCK;
+	for (i = 0; i < IOMMU_Ln_ENTRIES * IOMMU_Ln_ENTRIES; i++)
+		l2[i] = ((vm_paddr_t)i << IOMMU_L2_SHIFT) | attr;
+	for (i = 0; i < IOMMU_Ln_ENTRIES; i++)
+		l1[i] = vtophys(&l2[i * IOMMU_Ln_ENTRIES]) | IOMMU_L1_TABLE;
+	l0[0] = vtophys(l1) | IOMMU_L0_TABLE;
+	cpu_dcache_wb_range(l2, IOMMU_Ln_ENTRIES * PAGE_SIZE);
+	cpu_dcache_wb_range(l1, PAGE_SIZE);
+	cpu_dcache_wb_range(l0, PAGE_SIZE);
+
+	error = smmu_init_cd_ttb(sc, asid, vtophys(l0), &sc->ident_cd);
+	if (error != 0)
+		return (error);
+	sc->ident_asid = asid;
+	smmu_tlbi_asid(sc, asid);
+
+	return (0);
+}
+
+struct smmu_fw_sids_arg {
+	struct smmu_softc	*sc;
+	int			flags;
+#define	SMMU_FW_SIDS_RMR	0x1
+#define	SMMU_FW_SIDS_NAMED	0x2
+};
+
+static void
+smmu_fw_sid_cb(void *arg, int kind, u_int sid, u_int count, const char *name)
+{
+	struct smmu_fw_sids_arg *a;
+	struct smmu_softc *sc;
+	struct smmu_cd *cd;
+	bool bypass;
+	u_int i;
+	int error;
+
+	a = arg;
+	sc = a->sc;
+
+	if (kind == ACPI_IORT_SID_RMR && (a->flags & SMMU_FW_SIDS_RMR) != 0) {
+		if (sc->nrsv == nitems(sc->rsv)) {
+			device_printf(sc->dev, "IORT RMR: too many ranges, "
+			    "SIDs %#x-%#x left out\n", sid, sid + count - 1);
+			return;
+		}
+		error = smmu_identity_init(sc);
+		if (error != 0) {
+			device_printf(sc->dev, "IORT RMR: no identity "
+			    "domain (error %d), SIDs %#x-%#x left out\n",
+			    error, sid, sid + count - 1);
+			return;
+		}
+		sc->rsv[sc->nrsv].sid = sid;
+		sc->rsv[sc->nrsv].count = count;
+		sc->nrsv++;
+		cd = sc->ident_cd;
+		bypass = false;
+	} else if (kind == ACPI_IORT_SID_NAMED &&
+	    (a->flags & SMMU_FW_SIDS_NAMED) != 0) {
+		cd = NULL;
+		bypass = true;
+	} else
+		return;
+
+	for (i = 0; i < count; i++) {
+		if ((uint64_t)sid + i >= (1ul << sc->sid_bits))
+			break;
+		if (sc->features & SMMU_FEATURE_2_LVL_STREAM_TABLE) {
+			error = smmu_init_l1_entry(sc, sid + i);
+			if (error != 0)
+				break;
+		}
+		smmu_init_ste(sc, cd, sid + i, bypass);
+	}
+
+	device_printf(sc->dev, "IORT %s: SIDs %#x-%#x %s\n",
+	    name != NULL ? name : "RMR", sid, sid + i - 1,
+	    bypass ? "bypass" : "identity (stage 1, EATS)");
+}
+
+/*
+ * Give the stream IDs that busdma will never make a context for (IORT RMR
+ * nodes and named components) their STEs before the SMMU is enabled.
+ * hw.smmu.fw_sids: 0x1 RMR identity, 0x2 named components in bypass.
+ */
+static void
+smmu_setup_fw_sids(struct smmu_softc *sc)
+{
+	struct smmu_fw_sids_arg a;
+
+	a.sc = sc;
+	a.flags = SMMU_FW_SIDS_RMR | SMMU_FW_SIDS_NAMED;
+	TUNABLE_INT_FETCH("hw.smmu.fw_sids", &a.flags);
+	if (a.flags == 0)
+		return;
+	acpi_iort_smmuv3_fw_sids(rman_get_start(sc->res[0]), smmu_fw_sid_cb,
+	    &a);
+}
+#endif
+
 static int
 smmu_reset(struct smmu_softc *sc)
 {
@@ -1529,6 +1683,10 @@ smmu_reset(struct smmu_softc *sc)
 			return (ENXIO);
 		}
 	}
+
+#ifdef DEV_ACPI
+	smmu_setup_fw_sids(sc);
+#endif
 
 	if (sc->features & SMMU_FEATURE_ATS) {
 		reg |= CR0_ATSCHK;
@@ -2238,17 +2396,34 @@ smmu_find(device_t dev, device_t child)
 {
 	struct smmu_softc *sc;
 	uintptr_t xref;
+	u_int i, sid;
 	int err;
 
 	sc = device_get_softc(dev);
 
-	err = smmu_pci_get_sid(child, &xref, NULL);
+	err = smmu_pci_get_sid(child, &xref, &sid);
 	if (err)
 		return (ENOENT);
 
 	/* Check if xref is ours. */
 	if (xref != sc->xref)
 		return (EFAULT);
+
+	/*
+	 * SIDs of IORT RMR nodes keep the identity domain set up at attach:
+	 * no busdma context (it would replace the STE with an empty domain),
+	 * so the device gets the parent's DMA tag and physical addresses.
+	 */
+	for (i = 0; i < sc->nrsv; i++) {
+		if (sid >= sc->rsv[i].sid &&
+		    sid - sc->rsv[i].sid < sc->rsv[i].count) {
+			if (bootverbose)
+				device_printf(dev, "%s: SID %#x is reserved "
+				    "(IORT RMR), identity-mapped\n",
+				    device_get_nameunit(child), sid);
+			return (ENOENT);
+		}
+	}
 
 	return (0);
 }
