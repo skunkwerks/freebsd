@@ -281,6 +281,14 @@ struct pci_driver {
 	const struct pci_error_handlers       *err_handler;
 	bool				isdrm;
 	int				bsd_probe_return;
+	/*
+	 * Optional FreeBSD-side probe filter, run before the device is
+	 * attached.  Returns 0 to allow the match or an errno to reject it.
+	 * Lets a Linux driver refuse a function that LinuxKPI would
+	 * otherwise claim (e.g. a function whose BARs collide with a
+	 * sibling's).
+	 */
+	int  (*bsd_probe)(device_t dev, const struct pci_device_id *id);
 	int  (*bsd_iov_init)(device_t dev, uint16_t num_vfs,
 	    const nvlist_t *pf_config);
 	void  (*bsd_iov_uninit)(device_t dev);
