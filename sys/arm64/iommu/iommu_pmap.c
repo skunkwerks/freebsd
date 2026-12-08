@@ -83,6 +83,14 @@
 #define	smmu_l2_index(va)	(((va) >> IOMMU_L2_SHIFT) & IOMMU_Ln_ADDR_MASK)
 #define	smmu_l3_index(va)	(((va) >> IOMMU_L3_SHIFT) & IOMMU_Ln_ADDR_MASK)
 
+/*
+ * Memory attribute of SMMU DMA mappings.  Default Normal WB (stock FreeBSD:
+ * Device-nGnRnE for every page, which cut NVMe from 2.9 GB/s to 350 MB/s).
+ * Linux maps DMA for coherent masters as Normal WB (IOMMU_CACHE).  Set from
+ * dev.smmu.N.dma_wb / hw.smmu.dma_wb; applies to mappings made after a change.
+ */
+u_int smmu_pmap_dma_wb = 1;
+
 static vm_page_t _pmap_alloc_l3(struct smmu_pmap *pmap, vm_pindex_t ptepindex);
 static void _smmu_pmap_unwire_l3(struct smmu_pmap *pmap, vm_offset_t va,
     vm_page_t m, struct spglist *free);
@@ -709,7 +717,8 @@ smmu_pmap_enter(struct smmu_pmap *pmap, vm_offset_t va, vm_paddr_t pa,
 
 	va = trunc_page(va);
 	new_l3 = (pt_entry_t)(pa | ATTR_AF | ATTR_SH(ATTR_SH_IS) |
-	    ATTR_S1_IDX(VM_MEMATTR_DEVICE) | IOMMU_L3_PAGE);
+	    ATTR_S1_IDX(smmu_pmap_dma_wb ? VM_MEMATTR_WRITE_BACK :
+	    VM_MEMATTR_DEVICE) | IOMMU_L3_PAGE);
 	if ((prot & VM_PROT_WRITE) == 0)
 		new_l3 |= ATTR_S1_AP(ATTR_S1_AP_RO);
 	new_l3 |= ATTR_S1_XN; /* Execute never. */
