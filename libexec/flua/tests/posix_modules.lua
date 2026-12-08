@@ -18,7 +18,7 @@ local documented = {
 	["fnmatch"] = { "fnmatch" },
 	["libgen"] = { "basename", "dirname" },
 	["stdlib"] = { "realpath" },
-	["sys.socket"] = { "socket", "connect" },
+	["sys.socket"] = { "socket", "connect", "bind", "listen", "accept" },
 	["sys.stat"] = { "chmod" },
 	["sys.utsname"] = { "uname" },
 	["sys.wait"] = { "wait" },
@@ -72,3 +72,5 @@ check(math.type(socket.SOCK_DGRAM) == "integer",
     "SOCK_DGRAM is not an integer")
 check(socket.SOCK_STREAM ~= socket.SOCK_DGRAM,
     "SOCK_STREAM and SOCK_DGRAM are equal")
+check(math.type(socket.SOMAXCONN) == "integer" and socket.SOMAXCONN > 0,
+    "SOMAXCONN is not a positive integer")

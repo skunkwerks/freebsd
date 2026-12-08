@@ -3,7 +3,7 @@
 .\"
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\"
-.Dd October 6, 2026
+.Dd October 7, 2026
 .Dt LPOSIX 3lua
 .Os
 .Sh NAME
@@ -60,6 +60,15 @@ and
 .Fc
 .It
 .Fn connect fd sockaddr
+.It
+.Fn bind fd sockaddr
+.It
+.Fo listen
+.Fa fd
+.Op Fa backlog
+.Fc
+.It
+.Fn accept fd
 .El
 .It Va posix.sys.stat
 File status operations.
@@ -144,9 +153,24 @@ local reply = unistd.read(fd, 1024)
 print(reply)
 unistd.close(fd)
 .Ed
+.Pp
+Accept one connection on a
+.Ux Ns -domain
+socket and echo back whatever was sent:
+.Bd -literal -offset indent
+local fd = assert(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+assert(socket.bind(fd, { path = "/var/run/example.sock" }))
+assert(socket.listen(fd))
+local cfd = assert(socket.accept(fd))
+unistd.write(cfd, unistd.read(cfd, 1024))
+unistd.close(cfd)
+.Ed
 .Sh SEE ALSO
 .Xr flua 1 ,
+.Xr accept 2 ,
+.Xr bind 2 ,
 .Xr connect 2 ,
+.Xr listen 2 ,
 .Xr socket 2 ,
 .Xr unix 4
 .Sh AUTHORS
