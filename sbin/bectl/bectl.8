@@ -3,7 +3,7 @@
 .\"
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\"
-.Dd February 4, 2026
+.Dd September 15, 2026
 .Dt BECTL 8
 .Os
 .Sh NAME
@@ -393,6 +393,41 @@ Specifying
 will force the unmount if busy.
 .Pp
 Unmount will not remove the mount point.
+.El
+.Ss Custom Command Plugins
+.Nm
+supports implementing custom commands via specially named programs.
+When an unknown subcommand like
+.Cm my-subcommand
+is used, then
+.Nm
+will attempt to execute a program named
+.Pa bectl-my-subcommand
+from the current
+.Ev PATH
+and propagate the subcommand's exit status up to the caller, if it exists.
+.Pp
+In addition to passing the subcommand arguments on to the program, the following
+environment variables will be set:
+.Bl -tag -width indent
+.It Ev BE_ROOT
+The
+.Ar beroot
+to be operated on, which may come from the caller supplying the
+.Fl r
+flag.
+This variable will always be set.
+.It Ev BE_ACTIVE_NOW
+The boot environment that the running system was booted into.
+This variable may not be set if a different root was selected with the
+.Fl r
+flag, or if the system was not booted wth ZFS.
+.It Ev BE_ACTIVE_NEXT
+The boot envronment that is activated, as indicated by the
+.Va bootfs
+pool property.
+This variable may not be set if no boot environment has been activated on the
+pool to be operated on.
 .El
 .Ss Boot Environment Structures
 The traditional

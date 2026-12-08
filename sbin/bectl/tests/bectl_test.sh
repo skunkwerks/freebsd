@@ -649,6 +649,61 @@ bectl_rename_bootonce_cleanup()
 	bectl_cleanup $(get_zpool_name)
 }
 
+atf_test_case bectl_cmd_plugin cleanup
+bectl_cmd_plugin_head()
+{
+	atf_set "descr" "Check bectl handling of unknown commands"
+	atf_set "require.user" root
+	atf_set "require.progs" bectl
+}
+bectl_cmd_plugin_body()
+{
+	if [ "$(atf_config_get ci false)" = "true" ] && \
+		[ "$(uname -p)" = "i386" ]; then
+		atf_skip "https://bugs.freebsd.org/249055"
+	fi
+
+	if [ "$(atf_config_get ci false)" = "true" ] && \
+		[ "$(uname -p)" = "armv7" ]; then
+		atf_skip "https://bugs.freebsd.org/249229"
+	fi
+
+	cwd=$(realpath .)
+	zpool=$(make_zpool_name)
+	disk=${cwd}/disk.img
+	mount=${cwd}/mnt
+
+	bectl_create_setup ${zpool} ${disk} ${mount}
+	atf_check bectl -r ${zpool}/ROOT create -e default other
+	atf_check -s not-exit:0 -e 'match:Usage' \
+	    bectl -r ${zpool}/ROOT test-report
+
+	# Now create a script to handle that, and inject it into $PATH
+	cat <<EOF > $PWD/bectl-test-report
+echo "ARGS: \$*"
+env
+EOF
+
+	chmod 0755 $PWD/bectl-test-report
+	export PATH=$PATH:$PWD
+	atf_check -s exit:0 -o save:default.out \
+	    bectl -r ${zpool}/ROOT test-report arg1 arg2
+	atf_check -o not-empty grep "ARGS: arg1 arg2" default.out
+	atf_check -o not-empty grep "BE_ROOT=${zpool}/ROOT" default.out
+	atf_check -o not-empty grep "BE_ACTIVE_NOW=default" default.out
+	atf_check -s not-exit:0 \
+	    grep "^BE_ACTIVE_NEXT" default.out
+
+	atf_check -s exit:0 -o save:temp.out \
+	    bectl -r ${zpool}/ROOT test-report
+	atf_check -o ignore bectl -r ${zpool}/ROOT activate other
+	atf_check -o not-empty grep "BE_ACTIVE_NOW=default" temp.out
+}
+bectl_cmd_plugin_cleanup()
+{
+	bectl_cleanup $(get_zpool_name)
+}
+
 atf_init_test_cases()
 {
 	atf_add_test_case bectl_create
@@ -661,4 +716,5 @@ atf_init_test_cases()
 	atf_add_test_case bectl_promotion
 	atf_add_test_case bectl_destroy_bootonce
 	atf_add_test_case bectl_rename_bootonce
+	atf_add_test_case bectl_cmd_plugin
 }
