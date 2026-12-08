@@ -248,7 +248,7 @@ static void poll_timeout(struct mlx5_cmd_work_ent *ent)
 	struct mlx5_core_dev *dev = container_of(ent->cmd,
 						 struct mlx5_core_dev, cmd);
 	long poll_end = jiffies +
-				msecs_to_jiffies(MLX5_CMD_TIMEOUT_MSEC + 1000);
+				msecs_to_jiffies(ent->cmd->tout_msec + 1000);
 	u8 own;
 
 	do {
@@ -879,7 +879,7 @@ static void cmd_work_handler(struct work_struct *work)
 	struct mlx5_cmd_work_ent *ent = container_of(work, struct mlx5_cmd_work_ent, work);
 	struct mlx5_cmd *cmd = ent->cmd;
 	struct mlx5_core_dev *dev = container_of(cmd, struct mlx5_core_dev, cmd);
-        unsigned long cb_timeout = msecs_to_jiffies(MLX5_CMD_TIMEOUT_MSEC);
+        unsigned long cb_timeout = msecs_to_jiffies(cmd->tout_msec);
 	struct mlx5_cmd_layout *lay;
 	struct semaphore *sem;
 	bool poll_cmd = ent->polling;
@@ -961,7 +961,7 @@ static const char *deliv_status_to_str(u8 status)
 
 static int wait_func(struct mlx5_core_dev *dev, struct mlx5_cmd_work_ent *ent)
 {
-	unsigned long timeout = msecs_to_jiffies(MLX5_CMD_TIMEOUT_MSEC);
+	unsigned long timeout = msecs_to_jiffies(dev->cmd.tout_msec);
 	int err;
 
 	if (ent->polling) {
@@ -1551,6 +1551,46 @@ free_cmd_page(struct mlx5_core_dev *dev, struct mlx5_cmd *cmd)
 	sx_destroy(&cmd->dma_sx);
 }
 
+/*
+ * The timeout value reported in the initialization segment is a pair of
+ * fields: a two-bit multiplier (0 = ms, 1 = s, 2 = min, 3 = hours) and a value.
+ * Convert it to milliseconds.  A zero result means the firmware does not
+ * advertise a timeout and the driver default is kept.
+ */
+static u32
+mlx5_cmd_timeout_to_msec(u32 iseg_to)
+{
+	static const u32 mult[4] = { 1, 1000, 60000, 3600000 };
+	u64 msec;
+
+	msec = (u64)(iseg_to & 0xfffff) * mult[iseg_to >> 29 & 0x3];
+	return (msec > UINT_MAX ? UINT_MAX : (u32)msec);
+}
+
+/*
+ * Override the command execution timeout with the value advertised by the
+ * firmware in the initialization segment, if present.  Called after the
+ * command interface is enabled and the firmware has finished initializing.
+ */
+void
+mlx5_cmd_query_timeout(struct mlx5_core_dev *dev)
+{
+	struct mlx5_cmd *cmd = &dev->cmd;
+	u32 iseg_to, msec;
+
+	iseg_to = ioread32be(&dev->iseg->cmd_exec_to);
+	if (iseg_to == 0)
+		return;
+
+	msec = mlx5_cmd_timeout_to_msec(iseg_to);
+	if (msec != 0) {
+		cmd->tout_msec = msec;
+		mlx5_core_dbg(dev,
+		    "firmware command timeout is %u ms\n", msec);
+	}
+}
+EXPORT_SYMBOL(mlx5_cmd_query_timeout);
+
 int mlx5_cmd_init(struct mlx5_core_dev *dev)
 {
 	struct mlx5_cmd *cmd = &dev->cmd;
@@ -1560,6 +1600,7 @@ int mlx5_cmd_init(struct mlx5_core_dev *dev)
 	int i;
 
 	memset(cmd, 0, sizeof(*cmd));
+	cmd->tout_msec = MLX5_CMD_TIMEOUT_MSEC;
 	cmd_if_rev = cmdif_rev_get(dev);
 	if (cmd_if_rev != CMD_IF_REV) {
 		mlx5_core_err(dev,
