@@ -6327,6 +6327,16 @@ pci_reserve_map(device_t dev, device_t child, int type, int rid,
 		flags |= RF_PREFETCHABLE;
 
 	/*
+	 * A BAR is decoded by exactly one device, so its reservation must
+	 * never be shareable, whatever the driver asked for.  A shareable
+	 * request lets the parent's resource manager hand the range of
+	 * another function's BAR to this one, and a bridge that creates its
+	 * window for this request passes the flag on, which leaves the
+	 * window itself shareable and stops it from being grown later.
+	 */
+	flags &= ~RF_SHAREABLE;
+
+	/*
 	 * Allocate enough resource, and then write back the
 	 * appropriate BAR for that resource.
 	 */
