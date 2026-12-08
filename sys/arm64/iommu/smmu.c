@@ -548,10 +548,13 @@ smmu_cmdq_enqueue_cmd(struct smmu_softc *sc, struct smmu_cmdq_entry *entry)
 
 	SMMU_LOCK(sc);
 
-	/* Ensure that a space is available. */
-	do {
+	/*
+	 * Ensure that a space is available.  The cached CONS only lags
+	 * behind the SMMU, so if it already shows room there is room; read
+	 * the (uncached, slow) register only when the queue looks full.
+	 */
+	while (smmu_q_has_space(cmdq) == 0)
 		cmdq->lc.cons = bus_read_4(sc->res[0], cmdq->cons_off);
-	} while (smmu_q_has_space(cmdq) == 0);
 
 	slot = cmdq->lc.prod;
 	entry_addr = (void *)((uint64_t)cmdq->vaddr +
@@ -599,6 +602,27 @@ smmu_poll_until_consumed(struct smmu_softc *sc, struct smmu_queue *q)
 }
 
 /*
+ * Back off between polls for a CMD_SYNC.  A sync normally completes within a
+ * few microseconds, so a flat DELAY(100) made every map and unmap cost at
+ * least 100 us.  Spin first, then sleep 1 us, doubling up to 100 us.
+ */
+static void
+smmu_sync_backoff(u_int *delay)
+{
+	int i;
+
+	if (*delay == 0) {
+		for (i = 0; i < 64; i++)
+			cpu_spinwait();
+		*delay = 1;
+		return;
+	}
+	DELAY(*delay);
+	if (*delay < 100)
+		*delay = MIN(*delay * 2, 100);
+}
+
+/*
  * Wait until the CMD_SYNC in slot "slot" has been consumed.  The local copy
  * of the queue indices is shared and only valid under the lock, so read the
  * consumer index into a local variable.
@@ -609,12 +633,14 @@ smmu_sync_wait_poll(struct smmu_softc *sc, struct smmu_queue *q,
 {
 	sbintime_t start;
 	uint32_t cons, next;
+	u_int delay;
 
 	/* The index just past our sync, with the wrap bit. */
 	next = (Q_WRP(q, slot) | Q_IDX(q, slot)) + 1;
 	next = Q_WRP(q, next) | Q_IDX(q, next);
 
 	start = getsbinuptime();
+	delay = 0;
 	do {
 		cons = bus_read_4(sc->res[0], q->cons_off);
 		if (smmu_q_consumed(q, cons, next))
@@ -622,7 +648,7 @@ smmu_sync_wait_poll(struct smmu_softc *sc, struct smmu_queue *q,
 		if ((sc->features & SMMU_FEATURE_SEV) != 0)
 			wfe();
 		else
-			DELAY(100);
+			smmu_sync_backoff(&delay);
 	} while ((getsbinuptime() - start) < SBT_1S);
 
 	cons = bus_read_4(sc->res[0], q->cons_off);
@@ -638,18 +664,20 @@ smmu_sync_wait_msi(struct smmu_softc *sc, struct smmu_queue *q,
 {
 	sbintime_t start;
 	uint32_t *base;
+	u_int delay;
 
 	/* Wait for the sync completion. */
 	base = (void *)((uint64_t)q->vaddr +
 	    Q_IDX(q, slot) * CMDQ_ENTRY_DWORDS * 8);
 
 	start = getsbinuptime();
+	delay = 0;
 	do {
 		if (atomic_load_32(base) == 0) {
 			/* MSI write completed. */
 			return;
 		}
-		DELAY(100);
+		smmu_sync_backoff(&delay);
 	} while ((getsbinuptime() - start) < SBT_1S);
 
 	if (atomic_load_32(base) != 0)
