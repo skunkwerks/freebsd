@@ -180,8 +180,20 @@ init_param1(void)
 
 	hz = -1;
 	TUNABLE_INT_FETCH("kern.hz", &hz);
-	if (hz == -1)
+	if (hz == -1) {
+#if defined(__i386__) || defined(__amd64__)
 		hz = vm_guest > VM_GUEST_NO ? HZ_VM : HZ;
+#else
+		/*
+		 * The vm_guest detection for arm64 and riscv bhyve guests
+		 * sets vm_guest before init_param1(), so do not let that
+		 * silently halve the timer rate.  The HZ_VM reduction was
+		 * for emulated x86 timers; the arm64 and riscv virtual
+		 * timers are cheap and the guests keep HZ.
+		 */
+		hz = HZ;
+#endif
+	}
 
 	/* range check the "hz" value */
 	if (__predict_false(hz < HZ_MINIMUM))
