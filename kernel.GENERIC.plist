@@ -1,0 +1,1 @@
+@(root,wheel,0555,) /boot/modules/sbsa_wdt.ko
