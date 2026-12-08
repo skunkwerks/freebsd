@@ -43,7 +43,12 @@ set_memory_uc(unsigned long addr, int numpages)
 static inline int
 set_memory_wc(unsigned long addr, int numpages)
 {
-#ifdef VM_MEMATTR_WRITE_COMBINING
+#if defined(__aarch64__)
+	vm_size_t len;
+
+	len = (vm_size_t)numpages << PAGE_SHIFT;
+	return (-pmap_change_attr((void *)addr, len, VM_MEMATTR_UNCACHEABLE));
+#elif defined(VM_MEMATTR_WRITE_COMBINING)
 	vm_size_t len;
 
 	len = (vm_size_t)numpages << PAGE_SHIFT;
@@ -71,7 +76,9 @@ set_pages_uc(struct page *page, int numpages)
 static inline int
 set_pages_wc(struct page *page, int numpages)
 {
-#ifdef VM_MEMATTR_WRITE_COMBINING
+#if defined(__aarch64__)
+	return (lkpi_set_pages_attr(page, numpages, VM_MEMATTR_UNCACHEABLE));
+#elif defined(VM_MEMATTR_WRITE_COMBINING)
 	return (lkpi_set_pages_attr(page, numpages, VM_MEMATTR_WRITE_COMBINING));
 #else
 	return (set_pages_uc(page, numpages));

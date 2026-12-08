@@ -82,11 +82,23 @@ pgprot2cachemode(pgprot_t prot)
 
 #define	pgprot_noncached(prot)		\
 	(((prot) & VM_PROT_ALL) | cachemode2protval(VM_MEMATTR_UNCACHEABLE))
+#if defined(__aarch64__)
+/*
+ * arm64: VM_MEMATTR_WRITE_COMBINING is cacheable write-through,
+ * which must not be used for PCIe BARs; write-combining is Normal
+ * non-cacheable.  pgprot_noncached stays Normal non-cacheable too:
+ * the fault handler also applies it to RAM pages, and Device on a RAM page
+ * would change its direct-map alias as well.
+ */
+#define	pgprot_writecombine(prot)	\
+	(((prot) & VM_PROT_ALL) | cachemode2protval(VM_MEMATTR_UNCACHEABLE))
+#else
 #ifdef VM_MEMATTR_WRITE_COMBINING
 #define	pgprot_writecombine(prot)	\
 	(((prot) & VM_PROT_ALL) | cachemode2protval(VM_MEMATTR_WRITE_COMBINING))
 #else
 #define	pgprot_writecombine(prot)	pgprot_noncached(prot)
+#endif
 #endif
 
 #undef	PAGE_MASK
