@@ -970,6 +970,79 @@ vm_phys_alloc_npages(int domain, int pool, int npages, vm_page_t ma[])
 }
 
 /*
+ * Tries to allocate up to "npages" pages, each of which lies within
+ * [low, high), from the free page queues of the specified domain.  Returns
+ * the number of pages allocated and a pointer to each page through ma[].
+ *
+ * The returned pages need not be contiguous.  Unlike back-to-back calls to
+ * vm_phys_alloc_contig(..., 1, low, high, ...), each of which walks the free
+ * queues from their heads until it meets a page in range, the queues are
+ * walked once for the whole batch.  Whole free blocks are taken; the excess
+ * of the last one is returned to the free queues.  The allocated pages have
+ * no valid pool field set.
+ *
+ * The free page queues for the specified domain must be locked.
+ */
+int
+vm_phys_alloc_npages_range(int domain, int npages, vm_paddr_t low,
+    vm_paddr_t high, vm_page_t ma[])
+{
+	struct vm_freelist (*queues)[VM_NFREEPOOL][VM_NFREEORDER_MAX];
+	struct vm_freelist *fl;
+	struct vm_phys_seg *seg;
+	vm_page_t m, m_next;
+	vm_paddr_t pa;
+	int avail, end, i, oind, pind, segind;
+
+	KASSERT(domain >= 0 && domain < vm_ndomains,
+	    ("%s: domain %d is out of range", __func__, domain));
+	KASSERT(npages > 0 && npages <= 1 << (VM_NFREEORDER - 1),
+	    ("%s: npages %d is out of range", __func__, npages));
+	vm_domain_free_assert_locked(VM_DOMAIN(domain));
+	i = 0;
+	if (low >= high)
+		return (0);
+	queues = NULL;
+	for (segind = vm_phys_nsegs - 1; segind >= 0; segind--) {
+		seg = &vm_phys_segs[segind];
+		if (seg->start >= high || seg->domain != domain)
+			continue;
+		if (low >= seg->end)
+			break;
+		if (seg->free_queues == queues)
+			continue;
+		queues = seg->free_queues;
+		for (oind = 0; oind < VM_NFREEORDER; oind++) {
+			for (pind = vm_default_freepool; pind < VM_NFREEPOOL;
+			    pind++) {
+				fl = (*queues)[pind];
+				TAILQ_FOREACH_SAFE(m, &fl[oind].pl, plinks.q,
+				    m_next) {
+					pa = VM_PAGE_TO_PHYS(m);
+					if (pa < low || pa +
+					    ((vm_paddr_t)PAGE_SIZE << oind) >
+					    high)
+						continue;
+					vm_freelist_rem(fl, m, oind);
+					vm_phys_finish_init(m, oind);
+					avail = i + (1 << oind);
+					end = imin(npages, avail);
+					while (i < end)
+						ma[i++] = m++;
+					if (i == npages) {
+						vm_phys_enq_range(m, avail - i,
+						    (*queues)[VM_FREEPOOL_DEFAULT],
+						    VM_FREEPOOL_DEFAULT, 0);
+						return (i);
+					}
+				}
+			}
+		}
+	}
+	return (i);
+}
+
+/*
  * Allocate a contiguous, power of two-sized set of physical pages from the
  * specified free list.  The free list must be specified using one of the
  * manifest constants VM_FREELIST_*.
