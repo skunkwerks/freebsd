@@ -184,6 +184,15 @@
 #define	 IRQ_CTRL_GERROR_IRQEN	(1 << 0) /* Global errors int are enabled. */
 #define	SMMU_IRQ_CTRLACK	0x054
 #define	SMMU_GERROR		0x060
+#define	 GERROR_CMDQ_ERR	(1 << 0)
+#define	 GERROR_EVTQ_ABT_ERR	(1 << 2)
+#define	 GERROR_PRIQ_ABT_ERR	(1 << 3)
+#define	 GERROR_MSI_CMDQ_ABT_ERR	(1 << 4)
+#define	 GERROR_MSI_EVTQ_ABT_ERR	(1 << 5)
+#define	 GERROR_MSI_PRIQ_ABT_ERR	(1 << 6)
+#define	 GERROR_MSI_GERROR_ABT_ERR	(1 << 7)
+#define	 GERROR_SFM_ERR		(1 << 8)
+#define	 GERROR_ERR_MASK	0x1fd
 #define	SMMU_GERRORN		0x064
 #define	SMMU_GERROR_IRQ_CFG0	0x068
 #define	SMMU_GERROR_IRQ_CFG1	0x070
@@ -214,6 +223,10 @@
 #define	SMMU_CMDQ_CONS		0x09C
 #define	 CMDQ_CONS_ERR_S	24
 #define	 CMDQ_CONS_ERR_M	(0x7f << CMDQ_CONS_ERR_S)
+#define	 CMDQ_CERROR_NONE	0
+#define	 CMDQ_CERROR_ILL	1
+#define	 CMDQ_CERROR_ABT	2
+#define	 CMDQ_CERROR_ATC_INV_SYNC	3
 #define	SMMU_EVENTQ_BASE	0x0A0
 #define	 EVENTQ_BASE_WA		(1UL << 62) /* Write-Allocate. */
 #define	SMMU_EVENTQ_PROD	0x100A8
