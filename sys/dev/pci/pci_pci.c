@@ -1865,8 +1865,13 @@ pcib_expand_window(struct pcib_softc *sc, struct pcib_window *w, int type,
 
 	error = bus_adjust_resource(sc->dev, type, res, force_64k_base ?
 	    rman_get_start(res) : base, limit);
-	if (error)
+	if (error) {
+		if (bootverbose)
+			device_printf(sc->dev,
+			    "failed to expand %s window to %#jx-%#jx: %d\n",
+			    w->name, (uintmax_t)base, (uintmax_t)limit, error);
 		return (error);
+	}
 
 	/* Add the newly allocated region to the resource manager. */
 	if (w->base != base) {
