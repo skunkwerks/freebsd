@@ -459,6 +459,34 @@ static int iwl_mvm_rx_crypto(struct iwl_mvm *mvm, struct ieee80211_sta *sta,
 		BUILD_BUG_ON(IEEE80211_CCMP_PN_LEN != IEEE80211_GCMP_PN_LEN);
 		/* alg is CCM: check MIC only */
 		if (!(status & IWL_RX_MPDU_STATUS_MIC_OK)) {
+#if defined(__FreeBSD__)
+			/*
+			 * Local debug aid.  !MIC_OK is also reported when the
+			 * firmware holds no key for the frame's key id
+			 * (KEY_VALID clear), see iwl_mvm_rx_mgmt_prot().  Log
+			 * the key id and PN from the CCMP header so the two
+			 * cases can be told apart.  The device pads after the
+			 * IV, so the IV starts right after the 802.11 header,
+			 * as in iwl_mvm_check_pn().  The raw IV octets are
+			 * logged too, in buffer order, to check the decoding.
+			 */
+			unsigned int hl = ieee80211_hdrlen(hdr->frame_control);
+			const u8 *iv = (const u8 *)hdr + hl;
+
+			if (le16_to_cpu(desc->mpdu_len) >= hl + 8)
+				IWL_DEBUG_DROP(mvm,
+				    "bad MIC %6D > %6D fc 0x%04x keyid %u "
+				    "pn %02x%02x%02x%02x%02x%02x iv %8D "
+				    "key_valid %d replay %d status 0x%08x\n",
+				    hdr->addr2, ":", hdr->addr1, ":",
+				    le16_to_cpu(hdr->frame_control),
+				    iv[3] >> 6, iv[7], iv[6], iv[5], iv[4],
+				    iv[1], iv[0], iv, " ",
+				    !!(status & IWL_RX_MPDU_STATUS_KEY_VALID),
+				    !!(status & IWL_RX_MPDU_STATUS_REPLAY_ERROR),
+				    status);
+			else
+#endif
 			IWL_DEBUG_DROP(mvm,
 				       "Dropping packet, bad MIC (CCM/GCM)\n");
 			return -1;
