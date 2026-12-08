@@ -21,4 +21,9 @@ SUBDIR+= \
 	acpi_einj \
 	acpi_ged
 
+.if ${MACHINE_CPUARCH} == "aarch64"
+SUBDIR+= \
+	acpi_cppc
+.endif
+
 .include <bsd.subdir.mk>
