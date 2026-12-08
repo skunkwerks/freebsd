@@ -906,6 +906,21 @@ iommu_bus_dmamap_sync(bus_dma_tag_t dmat, bus_dmamap_t map1,
 	struct bus_dmamap_iommu *map __unused;
 
 	map = (struct bus_dmamap_iommu *)map1;
+#ifdef __aarch64__
+	/*
+	 * x86 needs nothing here, but arm64 does not order Normal memory
+	 * accesses against the Device register writes and reads that start
+	 * and complete DMA.  Use the barriers the arm64 bounce implementation
+	 * uses for coherent maps: CPU stores to the buffer must be visible
+	 * before the doorbell, and the device's writes must be observed before
+	 * the CPU reads the buffer.  Until map_tlbi=0 the CMD_SYNC that ended
+	 * every smmu_map() hid the missing PREWRITE barrier.
+	 */
+	if ((op & BUS_DMASYNC_POSTREAD) != 0)
+		dmb(oshld);
+	if ((op & (BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE)) != 0)
+		dmb(oshst);
+#endif
 	kmsan_bus_dmamap_sync(&map->kmsan_mem, op);
 }
 
