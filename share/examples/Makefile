@@ -85,6 +85,12 @@ SE_FIND_INTERFACE= \
 
 SE_DIRS+=	flua
 SE_FLUA=	libjail.lua
+SE_FLUA+=	fbsd_example.lua
+SE_FLUA+=	fetch_example.lua
+SE_FLUA+=	hash_example.lua
+SE_FLUA+=	lfs_example.lua
+SE_FLUA+=	posix_example.lua
+SE_FLUA+=	ucl_example.lua
 
 SE_DIRS+=	indent
 SE_INDENT=	indent.pro

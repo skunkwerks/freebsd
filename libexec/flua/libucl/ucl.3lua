@@ -1,0 +1,120 @@
+.\"
+.\" Copyright (c) 2024 FreeBSD
+.\"
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.Dd October 7, 2026
+.Dt UCL 3lua
+.Os
+.Sh NAME
+.Nm ucl.parser ,
+.Nm ucl.to_json ,
+.Nm ucl.to_config ,
+.Nm ucl.to_format
+.Nd Universal Configuration Language (UCL) Lua interface
+.Sh DESCRIPTION
+The
+.Nm ucl
+module provides functions for parsing UCL configuration data into Lua
+tables and emitting Lua tables as UCL or JSON.
+.Ss Module Functions
+.Bl -tag -width indent
+.It Fn ucl.parser
+Creates a new parser; see
+.Sx Parser Methods .
+.It Fn ucl.to_json obj Op compact
+Returns
+.Fa obj
+as JSON, without whitespace if
+.Fa compact
+is true.
+.It Fn ucl.to_config obj
+Returns
+.Fa obj
+in UCL configuration syntax.
+.It Fn ucl.to_format obj format Op sort
+Returns
+.Fa obj
+in the named
+.Fa format :
+one of
+.Dq json ,
+.Dq json-compact ,
+.Dq ucl ,
+.Dq yaml
+or
+.Dq msgpack ,
+with keys sorted if
+.Fa sort
+is true.
+.It Va ucl.null
+The value used for UCL null in Lua tables.
+.El
+.Ss Parser Methods
+.Bl -tag -width indent
+.It Fn parser:parse_string data Op format
+Parses
+.Fa data ,
+which is UCL unless another
+.Fa format
+is named as for
+.Fn ucl.to_format .
+Returns true, or false and an error message.
+.It Fn parser:parse_file path
+Parses the named file; returns true, or false and an error message.
+.It Fn parser:register_variable name value
+Registers a variable to be expanded as
+.Ql $name
+while parsing.
+.It Fn parser:register_variables table
+Registers every entry of
+.Fa table
+as a variable.
+.It Fn parser:get_object
+Returns the parsed data as a Lua table.
+.It Fn parser:get_object_wrapped
+Returns the parsed data as a UCL object, which has
+.Fn tolua ,
+.Fn tostring
+and
+.Fn validate
+methods.
+.It Fn parser:validate schema_file
+Validates the parsed data against the JSON schema in the named file;
+returns true, or false and an error message.
+.El
+.Sh EXAMPLES
+Parse a UCL configuration:
+.Bd -literal -offset indent
+local ucl = require "ucl"
+local parser = ucl.parser()
+assert(parser:parse_string([[
+    server {
+        host = "localhost";
+        port = 8080;
+    }
+]]))
+local obj = parser:get_object()
+print(obj.server.host)  -- prints "localhost"
+.Ed
+.Pp
+Use variables in UCL:
+.Bd -literal -offset indent
+local parser = ucl.parser()
+parser:register_variable("HOSTNAME", "example.com")
+assert(parser:parse_string('domain = "$HOSTNAME";'))
+print(parser:get_object().domain)  -- prints "example.com"
+.Ed
+.Pp
+Emit a Lua table as JSON:
+.Bd -literal -offset indent
+print(ucl.to_json({ name = "flua", ports = { 80, 443 } }))
+.Ed
+.Sh SEE ALSO
+.Xr flua 1 ,
+.Xr libucl 3
+.Sh AUTHORS
+The
+.Nm
+man page was written by
+.An FreeBSD
