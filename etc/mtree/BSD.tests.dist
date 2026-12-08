@@ -475,6 +475,8 @@
             atf-sh
             ..
         ..
+        flua
+        ..
         nuageinit
         ..
         pkg-serve
