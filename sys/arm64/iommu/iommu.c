@@ -88,7 +88,7 @@ iommu_domain_unmap_buf(struct iommu_domain *iodom,
 
 	iommu = iodom->iommu;
 	error = IOMMU_UNMAP(iommu->dev, iodom, entry->start, entry->end -
-	    entry->start);
+	    entry->start, 0);
 	return (error);
 }
 
@@ -426,17 +426,29 @@ iommu_domain_unload(struct iommu_domain *iodom,
     struct iommu_map_entries_tailq *entries, bool cansleep)
 {
 	struct iommu_map_entry *entry, *entry1;
+	struct iommu_unit *iommu;
 	int error __diagused;
 
-	TAILQ_FOREACH_SAFE(entry, entries, dmamap_link, entry1) {
+	/*
+	 * Clear and invalidate every entry first and wait for the
+	 * invalidations once, then free the address ranges.  A load of an
+	 * mbuf chain is one entry per page, and a wait per entry (about 2 us
+	 * each on GB10) held a 200G NIC's completion thread to ~6 Gbit/s.
+	 */
+	iommu = iodom->iommu;
+	TAILQ_FOREACH(entry, entries, dmamap_link) {
 		KASSERT((entry->flags & IOMMU_MAP_ENTRY_MAP) != 0,
 		    ("not mapped entry %p %p", iodom, entry));
-		error = iodom->ops->unmap(iodom, entry,
-		    cansleep ? IOMMU_PGF_WAITOK : 0);
+		error = IOMMU_UNMAP(iommu->dev, iodom, entry->start,
+		    entry->end - entry->start, IOMMU_UNMAP_NOSYNC);
 		KASSERT(error == 0, ("unmap %p error %d", iodom, error));
+	}
+	if (!TAILQ_EMPTY(entries))
+		IOMMU_UNMAP_SYNC(iommu->dev, iodom);
+	TAILQ_FOREACH_SAFE(entry, entries, dmamap_link, entry1) {
 		TAILQ_REMOVE(entries, entry, dmamap_link);
 		iommu_domain_free_entry(entry, true);
-        }
+	}
 
 	if (TAILQ_EMPTY(entries))
 		return;

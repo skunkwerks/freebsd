@@ -51,6 +51,18 @@
 
 INTERFACE iommu;
 
+HEADER {
+/* unmap flags */
+#define	IOMMU_UNMAP_NOSYNC	0x0001	/* caller calls IOMMU_UNMAP_SYNC */
+};
+
+CODE {
+	static void
+	iommu_unmap_sync_default(device_t dev, struct iommu_domain *iodom)
+	{
+	}
+};
+
 #
 # Check if the iommu controller dev is responsible to serve traffic
 # for a given child.
@@ -73,14 +85,25 @@ METHOD int map {
 };
 
 #
-# Unmap a virtual address VA.
+# Unmap a virtual address VA.  With IOMMU_UNMAP_NOSYNC the controller may
+# return before the device has stopped using the old translation; the
+# caller must call unmap_sync before it frees or reuses VA.
 #
 METHOD int unmap {
 	device_t		dev;
 	struct iommu_domain	*iodom;
 	vm_offset_t		va;
 	bus_size_t		size;
+	int			flags;
 };
+
+#
+# Wait until earlier IOMMU_UNMAP_NOSYNC unmaps in iodom are complete.
+#
+METHOD void unmap_sync {
+	device_t		dev;
+	struct iommu_domain	*iodom;
+} DEFAULT iommu_unmap_sync_default;
 
 #
 # Allocate an IOMMU domain.
