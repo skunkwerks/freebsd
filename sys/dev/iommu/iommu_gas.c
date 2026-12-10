@@ -795,10 +795,14 @@ iommu_gas_remove(struct iommu_domain *domain, iommu_gaddr_t start,
 	iommu_gas_remove_cleanup(domain, &gc, &r1, &r2);
 }
 
+/*
+ * Allocate an IOVA range for size bytes at offset without mapping anything.
+ * The caller maps pages into it with the domain's map_range op.
+ */
 int
-iommu_gas_map(struct iommu_domain *domain,
+iommu_gas_alloc(struct iommu_domain *domain,
     const struct bus_dma_tag_common *common, iommu_gaddr_t size, int offset,
-    u_int eflags, u_int flags, vm_page_t *ma, struct iommu_map_entry **res)
+    u_int eflags, u_int flags, struct iommu_map_entry **res)
 {
 	struct iommu_gas_match_args a;
 	struct iommu_map_entry *entry;
@@ -833,6 +837,23 @@ iommu_gas_map(struct iommu_domain *domain,
 	    (uintmax_t)entry->end, (uintmax_t)domain->end));
 	entry->flags |= eflags;
 	IOMMU_DOMAIN_UNLOCK(domain);
+
+	*res = entry;
+	return (0);
+}
+
+int
+iommu_gas_map(struct iommu_domain *domain,
+    const struct bus_dma_tag_common *common, iommu_gaddr_t size, int offset,
+    u_int eflags, u_int flags, vm_page_t *ma, struct iommu_map_entry **res)
+{
+	struct iommu_map_entry *entry;
+	int error;
+
+	error = iommu_gas_alloc(domain, common, size, offset, eflags, flags,
+	    &entry);
+	if (error != 0)
+		return (error);
 
 	error = domain->ops->map(domain, entry, ma, eflags,
 	    ((flags & IOMMU_MF_CANWAIT) != 0 ? IOMMU_PGF_WAITOK : 0));
