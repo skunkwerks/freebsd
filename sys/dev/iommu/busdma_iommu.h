@@ -49,6 +49,7 @@ struct bus_dmamap_iommu {
 	void *callback_arg;
 	struct mtx lock;
 	struct iommu_map_entries_tailq map_entries;
+	struct iommu_map_entry *chain;	/* range of the mbuf load in progress */
 	TAILQ_ENTRY(bus_dmamap_iommu) delay_link;
 	bool locked;
 	bool cansleep;
