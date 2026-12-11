@@ -1,11 +1,11 @@
 #!/bin/sh
-# fetch-vllm-image.sh - pull eugr/spark-vllm-b12x:latest (the vLLM container named by the
-# nvidia/Qwen3.8-Flash-Next-FP4-Local model card) from Docker Hub without docker and unpack it
-# as a Linuxulator root. Anonymous pull. Output: ~/src/vllm-root/{blobs,root} (D overrides the directory).
+# fetch-vllm-image.sh [TAG | sha256:DIGEST] - pull eugr/spark-vllm-b12x:latest (the vLLM container
+# named by the nvidia/Qwen3.8-Flash-Next-FP4-Local model card; REPO=owner/name for another image)
+# from Docker Hub without docker and unpack it as a Linuxulator root. Anonymous pull. Output: ~/src/vllm-root/{blobs,root} (D overrides the directory).
 # The blobs can be removed once it says "unpacked".
 # Unpacked as the calling user: device nodes and foreign owners are skipped on purpose.
 set -u
-REPO=eugr/spark-vllm-b12x; TAG=${1:-latest}
+REPO=${REPO:-eugr/spark-vllm-b12x}; TAG=${1:-latest}
 D=${D:-$HOME/src/vllm-root}; B=$D/blobs; R=$D/root
 mkdir -p $B $R
 tok() { curl -s -m 30 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$REPO:pull" |
