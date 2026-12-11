@@ -1,0 +1,12 @@
+comment = "FreeBSD GENERIC kernel with IOMMU support, no debugging ${KERNEL_FLAVOR}"
+
+desc = <<EOD
+The GENERIC-IOMMU-NODEBUG kernel, GENERIC-IOMMU without WITNESS, INVARIANTS
+and the other debugging options.  It is installed as
+/boot/kernel.GENERIC-IOMMU-NODEBUG, select it with
+kernel="kernel.GENERIC-IOMMU-NODEBUG" in loader.conf(5).
+EOD
+
+annotations {
+	set = kernels-generic-iommu
+}
