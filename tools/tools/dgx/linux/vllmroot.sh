@@ -1,6 +1,6 @@
 #!/bin/sh
 # vllmroot.sh CMD [ARGS] - run CMD inside the unpacked vLLM container (~/src/vllm-root/root, from
-# fetch-vllm-image.sh) as a Linuxulator chroot, with NVIDIA's Linux 580.178.04 libcuda (what
+# fetch-vllm-image.sh) as a Linuxulator chroot, with NVIDIA's Linux libcuda of the driver's version (what
 # nvidia-container-toolkit would inject on Linux), the driver repo's CUDA shim and, where the root
 # has liburing, uring_emu.so preloaded.  CMD runs as root in the chroot (vLLM's libzmq needs
 # sched_setscheduler, which the Linuxulator refuses to other users); VLLM_CHROOT_USER=name runs it
