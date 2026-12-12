@@ -10,8 +10,9 @@
 # NCCL runs over TCP sockets: the Linuxulator has no RDMA.
 #
 # Other settings: VLLM_MODEL (/models/hf/Qwen4-35B-A3B-FP8), HOST:PORT (127.0.0.1:8000),
-# GPUMEM (0.62), MAXLEN, KVGIB, MTP (0 or 1), MMATTN (TORCH_SDPA: the vision encoder's attention;
-# vllm_flash_attn has no SASS for sm_12x and its PTX is newer than the 580 driver can JIT).
+# GPUMEM (0.62), MAXLEN, KVGIB, MTP (0 or 1), MMATTN (the vision encoder's attention: FLASH_ATTN
+# on driver 595 or newer, else TORCH_SDPA; vllm_flash_attn has no SASS for sm_12x and its PTX is
+# from CUDA 13.2, which the 580 driver cannot JIT).
 # VLLM_MODEL must be the checkpoint's path on the host as well (vllmroot.sh MODELS_AT): the PLE
 # disk offload finds its shard files through /proc/self/maps, which shows host paths for nullfs.
 S=$(cd "$(dirname "$0")" && pwd)
@@ -27,6 +28,9 @@ case $TP in
     [ "$NODE_RANK" = 0 ] || dist="$dist --headless" ;;
 *)  echo "TP is 1 or 2" >&2; exit 1 ;;
 esac
+# hw.nvidia.version: "NVIDIA UNIX Open Kernel Module for aarch64  595.112.13  Release Build ..."
+drv=$(sysctl -n hw.nvidia.version 2>/dev/null | sed -n 's/.*aarch64  *\([0-9][0-9]*\)\..*/\1/p')
+if [ "${drv:-0}" -ge 595 ]; then : ${MMATTN:=FLASH_ATTN}; else : ${MMATTN:=TORCH_SDPA}; fi
 spec=; [ "$MTP" = 1 ] &&
     spec='{"method":"mtp","num_speculative_tokens":1,"index_share_for_mtp_iteration":true}'
 # the link settings go to the root's environment through VLLM_ENV_FILE's companion below
@@ -46,7 +50,7 @@ VLLM_ENV_FILE=$linkenv sh $S/vllmroot.sh vllm serve $M \
     --enable-chunked-prefill --enable-prefix-caching \
     --gpu-memory-utilization ${GPUMEM:-0.62} --kv-cache-memory-bytes $((KVGIB * 1073741824)) \
     --kv-cache-dtype fp8 --engram-config '{"disk_offload":true}' \
-    --disable-flashinfer-autotune --mm-encoder-attn-backend ${MMATTN:-TORCH_SDPA} \
+    --disable-flashinfer-autotune --mm-encoder-attn-backend $MMATTN \
     --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 \
     ${spec:+--speculative-config "$spec"} \
     $( [ "${NODE_RANK:-0}" = 0 ] && echo --host ${HOST:-127.0.0.1} --port ${PORT:-8000} ) "$@"
