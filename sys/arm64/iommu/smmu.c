@@ -495,6 +495,14 @@ make_cmd(struct smmu_softc *sc, uint64_t *cmd,
 			 */
 			cmd[1] |= TLBI_1_LEAF;
 		}
+		if (entry->tlbi.num != 0) {
+			/* Range: (NUM + 1) * 2^SCALE 4 KiB pages from addr. */
+			cmd[0] |= (uint64_t)(entry->tlbi.num - 1) <<
+			    TLBI_0_NUM_S;
+			cmd[0] |= (uint64_t)entry->tlbi.scale <<
+			    TLBI_0_SCALE_S;
+			cmd[1] |= (uint64_t)TLBI_1_TG_4K << TLBI_1_TG_S;
+		}
 		break;
 	case CMD_TLBI_NH_ASID:
 		cmd[0] |= (uint64_t)entry->tlbi.asid << TLBI_0_ASID_S;
@@ -762,7 +770,7 @@ smmu_tlbi_all(struct smmu_softc *sc)
 }
 
 static void
-smmu_tlbi_asid(struct smmu_softc *sc, uint16_t asid)
+smmu_tlbi_asid_nosync(struct smmu_softc *sc, uint16_t asid)
 {
 	struct smmu_cmdq_entry cmd;
 
@@ -770,6 +778,13 @@ smmu_tlbi_asid(struct smmu_softc *sc, uint16_t asid)
 	cmd.opcode = CMD_TLBI_NH_ASID;
 	cmd.tlbi.asid = asid;
 	smmu_cmdq_enqueue_cmd(sc, &cmd);
+}
+
+static void
+smmu_tlbi_asid(struct smmu_softc *sc, uint16_t asid)
+{
+
+	smmu_tlbi_asid_nosync(sc, asid);
 	smmu_sync(sc);
 }
 
@@ -784,7 +799,63 @@ smmu_tlbi_va(struct smmu_softc *sc, vm_offset_t va, uint16_t asid)
 	cmd.tlbi.vmid = 0;
 	cmd.tlbi.leaf = true; /* We change only L3. */
 	cmd.tlbi.addr = va;
+	cmd.tlbi.num = 0;
+	cmd.tlbi.scale = 0;
 	smmu_cmdq_enqueue_cmd(sc, &cmd);
+}
+
+/*
+ * Invalidate npages leaf entries from va.  With range invalidation (IDR3.RIL)
+ * each command covers (NUM + 1) * 2^SCALE pages, so a typical busdma unmap
+ * takes one or two commands instead of one per page.  The caller syncs.
+ */
+static void
+smmu_tlbi_range(struct smmu_softc *sc, vm_offset_t va, u_long npages,
+    uint16_t asid)
+{
+	struct smmu_cmdq_entry cmd;
+	u_long num;
+	u_int scale;
+
+	if (npages == 0)
+		return;
+
+	if (sc->unmap_inv == 2 && npages > sc->unmap_asid_pages) {
+		smmu_tlbi_asid_nosync(sc, asid);
+		return;
+	}
+
+	if (sc->unmap_inv == 0 ||
+	    (sc->features & SMMU_FEATURE_RANGE_INV) == 0) {
+		for (; npages > 0; npages--, va += PAGE_SIZE)
+			smmu_tlbi_va(sc, va, asid);
+		return;
+	}
+
+	cmd.opcode = CMD_TLBI_NH_VA;
+	cmd.tlbi.asid = asid;
+	cmd.tlbi.vmid = 0;
+	cmd.tlbi.leaf = true;
+	while (npages > 0) {
+		/* npages >> scale is odd, so num is 1..31. */
+		scale = ffsl(npages) - 1;
+		num = (npages >> scale) & TLBI_0_NUM_MAX;
+		cmd.tlbi.addr = va;
+		cmd.tlbi.num = num;
+		cmd.tlbi.scale = scale;
+		/*
+		 * A range command with TTL, NUM and SCALE all zero is
+		 * reserved (SMMUv3 4.4.2.1; Linux fixed the same encoding in
+		 * 2020).  We leave TTL at 0, so send one page as a plain
+		 * non-range TLBI.  On GB10 the reserved form hung the box
+		 * within a second (BOOT 191/192).
+		 */
+		if (num == 1 && scale == 0)
+			cmd.tlbi.num = 0;
+		smmu_cmdq_enqueue_cmd(sc, &cmd);
+		va += (num << scale) * PAGE_SIZE;
+		npages -= num << scale;
+	}
 }
 
 static void
@@ -1991,6 +2062,12 @@ smmu_add_sysctls(struct smmu_softc *sc)
 	    &sc->cmdq_atc, 0, "Command queue CERROR_ATC_INV_SYNC errors");
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "features", CTLFLAG_RD,
 	    &sc->features, 0, "SMMU_FEATURE_* bits (0x8000 range invalidation)");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "unmap_inv", CTLFLAG_RW,
+	    &sc->unmap_inv, 0,
+	    "Unmap invalidation: 0 per page, 1 range (RIL), 2 range or ASID");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "unmap_asid_pages", CTLFLAG_RW,
+	    &sc->unmap_asid_pages, 0,
+	    "unmap_inv=2: invalidate the whole ASID above this many pages");
 	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "tlbi_cmds", CTLFLAG_RD,
 	    &sc->tlbi_cmds, 0, "TLBI_NH_VA/ASID commands queued");
 	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "sync_cmds", CTLFLAG_RD,
@@ -2043,6 +2120,11 @@ smmu_attach(device_t dev)
 		return (ENXIO);
 	}
 
+	/* New invalidation behaviour by default; the tunables undo it. */
+	sc->unmap_inv = 1;
+	sc->unmap_asid_pages = 512;
+	getenv_uint("hw.smmu.unmap_inv", &sc->unmap_inv);
+	getenv_uint("hw.smmu.unmap_asid_pages", &sc->unmap_asid_pages);
 	smmu_add_sysctls(sc);
 
 	return (0);
@@ -2089,17 +2171,15 @@ smmu_unmap(device_t dev, struct iommu_domain *iodom,
 
 	dprintf("%s: %lx, %ld, domain %d\n", __func__, va, size, domain->asid);
 
+	/* Clear the PTEs, then invalidate what was removed in one go. */
 	for (i = 0; i < size; i += PAGE_SIZE) {
-		if (smmu_pmap_remove(&domain->p, va) == 0) {
-			/* pmap entry removed, invalidate TLB. */
-			smmu_tlbi_va(sc, va, domain->asid);
-		} else {
+		if (smmu_pmap_remove(&domain->p, va + i) != 0) {
 			err = ENOENT;
 			break;
 		}
-		va += PAGE_SIZE;
 	}
 
+	smmu_tlbi_range(sc, va, i / PAGE_SIZE, domain->asid);
 	smmu_sync(sc);
 
 	return (err);
