@@ -547,6 +547,17 @@ smmu_cmdq_enqueue_cmd(struct smmu_softc *sc, struct smmu_cmdq_entry *entry)
 	    Q_IDX(cmdq, cmdq->lc.prod) * CMDQ_ENTRY_DWORDS * 8);
 	memcpy(entry_addr, cmd, CMDQ_ENTRY_DWORDS * 8);
 
+	/*
+	 * The queue is Normal cacheable memory and PROD is a Device register.
+	 * Arm does not order a Normal store before a later Device store, so
+	 * without a barrier the SMMU can see the new PROD and fetch the slot
+	 * before the command (and any page table or STE/CD update made
+	 * before it) is visible.  It then runs stale data: zeroes on the
+	 * first pass round the queue (CERROR_ILL, opcode 0), an old command
+	 * after that.  Linux orders this with dma_wmb() in writel().
+	 */
+	wmb();
+
 	/* Increment prod index. */
 	cmdq->lc.prod = smmu_q_inc_prod(cmdq);
 	bus_write_4(sc->res[0], cmdq->prod_off, cmdq->lc.prod);
