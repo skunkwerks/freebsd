@@ -1,6 +1,6 @@
 #
 # GENERIC-IOMMU -- GENERIC with the SMMUv3 driver (smmu.c) and busdma IOMMU
-# support, for testing IORT RMR handling on NVIDIA GB10 (DGX Spark).
+# support, for arm64 systems with an SMMUv3.
 # Boot with hw.iommu.dma=1: with 0 no PCI device gets a stream table entry.
 #
 
