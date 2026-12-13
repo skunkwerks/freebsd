@@ -91,6 +91,7 @@ SE_FLUA+=	hash_example.lua
 SE_FLUA+=	lfs_example.lua
 SE_FLUA+=	posix_example.lua
 SE_FLUA+=	ucl_example.lua
+SE_FLUA+=	unixhttpd.lua
 
 SE_DIRS+=	indent
 SE_INDENT=	indent.pro
