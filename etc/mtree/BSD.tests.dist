@@ -831,6 +831,8 @@
         ..
         compat32
         ..
+        conf
+        ..
         cpuctl
         ..
         devrandom

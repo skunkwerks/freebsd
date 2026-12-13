@@ -48,6 +48,18 @@
 #	-v	Print TYPE REVISION BRANCH RELEASE VERSION RELDATE variables
 #		like the -V command
 #
+#	-x	Print an RSS 2.0 <item> describing this release and exit.
+#		The release described is that of the source tree containing
+#		the current directory, falling back to this script's own
+#		tree.
+#		The optional <link> and <description> are taken from the
+#		RSS_LINK and RSS_DESCRIPTION environment variables.
+#		pubDate is SOURCE_DATE_EPOCH if set, otherwise the date of the
+#		last commit to change BRANCH in this file.
+#		guid is RELEASE, so it depends only on REVISION and BRANCH.
+#		freebsd:major, :minor, :branch and :patch are parsed from
+#		REVISION and BRANCH.
+#
 
 TYPE="FreeBSD"
 REVISION="16.0"
@@ -66,7 +78,7 @@ fi
 while :
 do
 	case "$1" in
-	*=*) eval "$1"; shift;;
+	*=*) eval "$1"; overrides="${overrides} ${1%%=*}"; shift;;
 	*) break;;
 	esac
 done
@@ -113,7 +125,7 @@ COPYRIGHT="$COPYRIGHT
 builddir=$(pwd)
 include_metadata=yes
 modified=no
-while getopts cd:rRvV: opt; do
+while getopts cd:rRvV:x opt; do
 	case "$opt" in
 	c)
 		echo "$COPYRIGHT"
@@ -141,6 +153,9 @@ while getopts cd:rRvV: opt; do
 		eval val=\$${v}
 		echo ${v}=\"${val}\"
 		VARS_ONLY_EXIT=1
+		;;
+	x)
+		rss=yes
 		;;
 	esac
 done
@@ -186,6 +201,115 @@ got_tree_modified()
 {
 	( cd ${VCSTOP} && $got_cmd status -S '?m' | grep -q . )
 }
+
+xmlesc()
+{
+	printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+rss_git()
+{
+	${rss_git_cmd} -C "${SYSDIR}/conf" --git-dir="${VCSDIR}" \
+	    --work-tree="${VCSTOP}" "$@" 2>/dev/null
+}
+
+if [ -n "$rss" ]; then
+	LC_ALL=C; export LC_ALL
+
+	# Describe the source tree containing the current directory rather
+	# than the one this script lives in.  Stop short of /, since /sys
+	# is usually a link to the installed /usr/src.
+	d=$(pwd -P)
+	while [ "$d" != / ]; do
+		if [ -r "$d/sys/conf/newvers.sh" ]; then
+			SYSDIR="$d/sys"
+			break
+		fi
+		d=$(dirname "$d")
+	done
+	for v in TYPE REVISION BRANCH; do
+		case " ${overrides} " in
+		*" $v "*)
+			;;
+		*)
+			eval "$(awk -v v="$v" 'index($0, v "=") == 1 { print; exit }' \
+			    "${SYSDIR}/conf/newvers.sh")"
+			;;
+		esac
+	done
+	if [ -n "${BRANCH_OVERRIDE}" ]; then
+		BRANCH=${BRANCH_OVERRIDE}
+	fi
+	case " ${overrides} " in
+	*" RELEASE "*)
+		;;
+	*)
+		RELEASE="${REVISION}-${BRANCH}"
+		;;
+	esac
+	case " ${overrides} " in
+	*" VERSION "*)
+		;;
+	*)
+		VERSION="${TYPE} ${RELEASE}"
+		;;
+	esac
+	RELDATE=$(awk '/^#define[[:space:]]*__FreeBSD_version/ {print $3}' \
+	    ${PARAMFILE:-${SYSDIR}/sys/param.h})
+	rfc822='%a, %d %b %Y %H:%M:%S %z'
+	rss_ns="https://www.FreeBSD.org/xmlns/release/1.0"
+
+	if findvcs .git; then
+		for dir in /usr/bin /usr/local/bin; do
+			if [ -x "${dir}/git" ]; then
+				rss_git_cmd="${dir}/git"
+				break
+			fi
+		done
+	fi
+
+	if [ -n "$SOURCE_DATE_EPOCH" ]; then
+		if ! pubdate=$(date -ur "$SOURCE_DATE_EPOCH" "+$rfc822" 2>/dev/null); then
+			echo "Invalid SOURCE_DATE_EPOCH" >&2
+			exit 1
+		fi
+	elif [ -n "$rss_git_cmd" ]; then
+		pubdate=$(rss_git log -1 -G'^BRANCH=' --format=%cd \
+		    --date=format:"$rfc822" -- newvers.sh)
+	fi
+
+	major=${REVISION%%.*}
+	minor=${REVISION#*.}
+	[ "$minor" = "$REVISION" ] && minor=0
+	case "$BRANCH" in
+	*-p[0-9]*)
+		patch=${BRANCH##*-p}
+		branch=${BRANCH%-p*}
+		;;
+	*)
+		patch=0
+		branch=$BRANCH
+		;;
+	esac
+
+	echo "<item xmlns:freebsd=\"${rss_ns}\">"
+	echo "	<title>$(xmlesc "${VERSION}")</title>"
+	echo "	<guid isPermaLink=\"false\">$(xmlesc "${RELEASE}")</guid>"
+	if [ -n "${RSS_LINK}" ]; then
+		echo "	<link>$(xmlesc "${RSS_LINK}")</link>"
+	fi
+	if [ -n "${pubdate}" ]; then
+		echo "	<pubDate>${pubdate}</pubDate>"
+	fi
+	echo "	<description>$(xmlesc "${RSS_DESCRIPTION:-${VERSION}}")</description>"
+	echo "	<freebsd:major>$(xmlesc "${major}")</freebsd:major>"
+	echo "	<freebsd:minor>$(xmlesc "${minor}")</freebsd:minor>"
+	echo "	<freebsd:branch>$(xmlesc "${branch}")</freebsd:branch>"
+	echo "	<freebsd:patch>$(xmlesc "${patch}")</freebsd:patch>"
+	echo "	<freebsd:osreldate>${RELDATE}</freebsd:osreldate>"
+	echo "</item>"
+	exit 0
+fi
 
 LC_ALL=C; export LC_ALL
 if [ ! -r version ]
