@@ -11,6 +11,9 @@
 # D = where the root is, W = the driver repo's work directory, MODELS = mounted read-only at
 # MODELS_AT (/models).  A file mapped from a nullfs mount shows in /proc/self/maps under its host
 # path, so a model that looks itself up there (Qwen4's PLE disk offload) needs MODELS_AT=$MODELS.
+# VLLMRS = a native, static vllm-rs (misc/vllm-rs) to use in place of the image's Linux build: it
+# is copied into the root and named in VLLM_RUST_FRONTEND_PATH, which vLLM reads only when
+# VLLM_USE_RUST_FRONTEND=1.  Unset: the image's own.
 S=$(cd "$(dirname "$0")" && pwd)
 D=${D:-$HOME/src/vllm-root}; R=${R:-$D/root}
 W=${W:-$HOME/src/nvidia-gb10-freebsd/work}
@@ -30,6 +33,12 @@ done
 # the toolkit also provides the unversioned name; b12x's native loader links with -lcuda (LIBRARY_PATH below)
 [ -e $R/usr/local/nvidia/lib64/libcuda.so ] || ln -s libcuda.so.1 $R/usr/local/nvidia/lib64/libcuda.so
 cmp -s $SHIM $R/opt/shim/shim.so || cp $SHIM $R/opt/shim/shim.so
+rsenv=
+if [ -n "${VLLMRS:-}" ]; then
+    mkdir -p $R/opt/vllm-rs
+    cmp -s $VLLMRS $R/opt/vllm-rs/vllm-rs || cp $VLLMRS $R/opt/vllm-rs/vllm-rs || exit 1
+    rsenv=VLLM_RUST_FRONTEND_PATH=/opt/vllm-rs/vllm-rs
+fi
 printf '65536\n' > $R/root/.cache/sa/mmap_min_addr.txt; printf 'cuda\n' > $R/root/.cache/sa/comm.txt
 m linprocfs /proc; m linsysfs /sys; m devfs /dev; m fdescfs /dev/fd "-o linrdlnk"; m tmpfs /dev/shm "-o mode=1777"
 mount | grep -q " on $R$MODELS_AT " || ${DOAS-doas} mount -t nullfs -o ro $MODELS $R$MODELS_AT
@@ -64,4 +73,4 @@ exec ${DOAS-doas} chroot ${VLLM_CHROOT_USER:+-u $VLLM_CHROOT_USER} $R /usr/bin/e
     SHIM_COMM=/root/.cache/sa/comm.txt SHIM_ABSTRACT_DIR=/root/.cache/sa \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas VLLM_BASE_DIR=/workspace/vllm \
-    $extra "$@"
+    $rsenv $extra "$@"
