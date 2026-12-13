@@ -95,6 +95,13 @@ ntpd_precmd()
 {
 	local driftopt
 
+	# The pidfile is always in the ntp dir.  Without the dir ntpd writes
+	# no pidfile, rc cannot find the running daemon, and every start
+	# runs another ntpd.
+	if [ ! -d "${_ntp_default_dir}" ]; then
+		mkdir -m 0755 "${_ntp_default_dir}" || return 1
+	fi
+
 	# If we can run as a non-root user, switch uid to ntpd and use the
 	# new default location for the driftfile inside the ntpd-owned dir.
 	# Otherwise, figure out what to do about the driftfile option.  If set
