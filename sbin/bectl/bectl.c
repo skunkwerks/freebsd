@@ -6,9 +6,11 @@
 
 #include <sys/param.h>
 #include <sys/mount.h>
+#include <sys/wait.h>
 #include <err.h>
 #include <errno.h>
 #include <libutil.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -567,6 +569,56 @@ save_cmdline(int argc, char *argv[])
 	return (cmdline);
 }
 
+static bool
+bectl_cmd_plugin(char *argv[])
+{
+	extern char **environ;
+	const char *active, *nextboot;
+	char *plugin;
+	int error, status;
+	pid_t cpid, wpid;
+
+	/*
+	 * For unknown commands, we'll try to prepend "bectl-" and execute a
+	 * script in $PATH to allow plugins to be provided.  This model allows
+	 * them to use BE_ROOT / BE_ACTIVE_* to operate on a BE root that has
+	 * been confirmed sane by bectl(8).
+	 */
+	if (asprintf(&plugin, "bectl-%s", argv[0]) == -1)
+		err(2, "asprintf");
+
+	setenv("BE_ROOT", be_root_path(be), 1);
+	active = be_active_name(be);
+	if (*active != '\0')
+		setenv("BE_ACTIVE_NOW", active, 1);
+
+	nextboot = be_nextboot_name(be);
+	if (*nextboot != '\0')
+		setenv("BE_ACTIVE_NEXT", nextboot, 1);
+
+	error = posix_spawnp(&cpid, plugin, NULL, NULL, argv, environ);
+	free(plugin);
+	if (error == 0) {
+		while ((wpid = waitpid(cpid, &status, 0)) != cpid) {
+			if (wpid == -1 && errno != EINTR)
+				err(1, "waitpid");
+		}
+
+		/* Don't hide a bad exit. */
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			if (WIFEXITED(status))
+				exit(status);
+			else
+				exit(127 + WTERMSIG(status));
+		}
+	} else {
+		errno = error;
+	}
+
+	return (error == 0);
+
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -597,16 +649,22 @@ main(int argc, char *argv[])
 	optreset = 1;
 	optind = 1;
 
-	if ((cmd = get_cmd_info(command)) == NULL) {
-		fprintf(stderr, "Unknown command: %s\n", command);
-		return (usage(false));
-	}
-
+	cmd = get_cmd_info(command);
 	if ((be = libbe_init(root)) == NULL) {
-		if (!cmd->silent)
+		if (cmd == NULL || !cmd->silent)
 			fprintf(stderr, "libbe_init(\"%s\") failed.\n",
 			    root != NULL ? root : "");
 		return (-1);
+	}
+
+	if (cmd == NULL) {
+		if (!bectl_cmd_plugin(argv)) {
+			fprintf(stderr, "Unknown command: %s\n", command);
+			return (usage(false));
+		}
+
+		libbe_close(be);
+		return (0);
 	}
 
 	if (cmd->save_history)
