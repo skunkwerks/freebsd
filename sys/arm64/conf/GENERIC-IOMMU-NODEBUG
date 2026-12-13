@@ -1,0 +1,7 @@
+#
+# GENERIC-IOMMU-NODEBUG -- GENERIC-IOMMU without WITNESS, INVARIANTS and the other debug options
+#
+include		GENERIC-IOMMU
+include		"std.nodebug"
+
+ident		GENERIC-IOMMU-NODEBUG
