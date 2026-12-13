@@ -2150,6 +2150,15 @@ static const struct pci_device_id mlx5_core_pci_table[] = {
 	{ PCI_VDEVICE(MELLANOX, 4142) },
 	{ PCI_VDEVICE(MELLANOX, 4143) },
 	{ PCI_VDEVICE(MELLANOX, 4144) },
+	/*
+	 * ConnectX-7 as shipped on the NVIDIA GB10 (DGX Spark / ASUS Ascent
+	 * GX10).  Firmware assigns both functions the same 32 MiB BAR0 and
+	 * the bridge has only one prefetchable slot, so the second function
+	 * can never be driven; skip it rather than attach and fail.
+	 */
+	{ .vendor = PCI_VENDOR_ID_MELLANOX, .device = 4129,
+	    .subvendor = PCI_ANY_ID, .subdevice = 0x21ec,
+	    .driver_data = MLX5_PCI_DEV_COLLIDING_FN }, /* ConnectX-7 (0x1021), GB10 */
 	{ PCI_VDEVICE(MELLANOX, 0xa2d2) }, /* BlueField integrated ConnectX-5 network controller */
 	{ PCI_VDEVICE(MELLANOX, 0xa2d3), .driver_data = MLX5_PCI_DEV_IS_VF }, /* BlueField integrated ConnectX-5 network controller VF */
 	{ PCI_VDEVICE(MELLANOX, 0xa2d6) }, /* BlueField-2 integrated ConnectX-6 Dx network controller */
@@ -2172,6 +2181,29 @@ void mlx5_recover_device(struct mlx5_core_dev *dev)
 		mlx5_pci_resume(dev->pdev);
 }
 
+static int
+mlx5_pci_probe(device_t dev, const struct pci_device_id *id)
+{
+
+	/*
+	 * Some platforms give every function of a multi-function adapter the
+	 * same BAR0 and provide no spare window to relocate it (the GB10
+	 * ConnectX-7 is one).  The second function then cannot talk to the
+	 * firmware at all: its commands are never consumed, so ALLOC_UAR and
+	 * MANAGE_PAGES fail and the interface is never created.  Claim only
+	 * function 0 and leave the rest alone.
+	 */
+	if ((id->driver_data & MLX5_PCI_DEV_COLLIDING_FN) != 0 &&
+	    pci_get_function(dev) != 0) {
+		device_printf(dev,
+		    "skipping function %d: BAR0 collides with function 0\n",
+		    pci_get_function(dev));
+		return (ENXIO);
+	}
+
+	return (0);
+}
+
 struct pci_driver mlx5_core_driver = {
 	.name           = DRIVER_NAME,
 	.id_table       = mlx5_core_pci_table,
@@ -2179,6 +2211,7 @@ struct pci_driver mlx5_core_driver = {
 	.probe          = init_one,
 	.remove         = remove_one,
 	.err_handler	= &mlx5_err_handler,
+	.bsd_probe	= mlx5_pci_probe,
 #ifdef PCI_IOV
 	.bsd_iov_init	= mlx5_iov_init,
 	.bsd_iov_uninit	= mlx5_iov_uninit,
