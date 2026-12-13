@@ -28,6 +28,8 @@ OBJ=		${WORK}/obj
 JOBS?=		20
 MNT=		/mnt
 NOTES?=		${HOME}/ai/spark
+# nvrm-info: the package installs it in /usr/local/bin; look on PATH first
+NVRMINFO!=	command -v nvrm-info || echo /usr/local/bin/nvrm-info
 KENV=		env PATH=/sbin:/bin:/usr/sbin:/usr/bin MAKEOBJDIRPREFIX=/usr/obj
 
 # Boot environments: BE= is the new test BE (required by be/arm);
@@ -173,7 +175,7 @@ be: be-check
 	doas kldxref ${MNT}/boot/modules
 	test -x ${MNT}/usr/sbin/nvrm-info || { \
 	    doas install -m 444 ${STAGE}/usr/local/lib/libnvrm.so.1 ${MNT}/usr/lib/ && \
-	    doas install -m 555 ${STAGE}/usr/local/sbin/nvrm-info ${MNT}/usr/sbin/; }
+	    doas install -m 555 ${STAGE}/usr/local/bin/nvrm-info ${MNT}/usr/sbin/; }
 	doas sysrc -f ${MNT}/etc/rc.conf netdump_enable=NO dumpdev=/dev/gpt/swap0
 	@for l in 'kernel="kernel.patched"' 'kern.panic_reboot_wait_time="5"' \
 	    'debug.debugger_on_panic="0"' 'hw.nvidia.registry.EnableGpuFirmware="1"' \
@@ -207,13 +209,13 @@ load:
 	    doas kldload /boot/modules/$$m.ko || exit 1; ${SNAP}; \
 	    if [ $$m = nvidia ]; then \
 	        echo "== first open (GSP boot)"; sync; \
-	        nvrm-info --json > ${NOTES}/tmp/nvrm-info-last.json || exit 1; \
+	        ${NVRMINFO} --json > ${NOTES}/tmp/nvrm-info-last.json || exit 1; \
 	        m=nvidia-opened; ${SNAP}; fi; \
 	done
 	@${MAKE} -f ${.CURDIR}/Makefile.dgx status
 
 check:
-	nvrm-info --json | head -c 300; echo
+	${NVRMINFO} --json | head -c 300; echo
 	doas ${OBJ}/kmsprobe -b | tail -3
 	${U}/nvidia-smi/nvidia-smi
 	${NVVK} vulkaninfo --summary | grep -E 'deviceName|apiVersion|driverInfo'
