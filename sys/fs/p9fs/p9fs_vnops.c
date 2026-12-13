@@ -1966,6 +1966,10 @@ p9fs_doio(struct vnode *vp, struct buf *bp, struct p9_fid *vofid, struct ucred *
 
 				/* Copy count bytes into the uio */
 				ret = p9_client_read(vofid, offset, count, io_buffer);
+				if (ret < 0) {
+					error = -ret;
+					goto out;
+				}
 				error = uiomove(io_buffer, ret, uiov);
 
 				if (error != 0)
@@ -2009,8 +2013,10 @@ p9fs_doio(struct vnode *vp, struct buf *bp, struct p9_fid *vofid, struct ucred *
 					/* Copy count bytes from the uio */
 					ret = p9_client_write(vofid, offset, count,
                                                 io_buffer + off);
-					if (ret < 0)
+					if (ret < 0) {
+						error = -ret;
 						goto out;
+					}
 
 					P9_DEBUG(VOPS, "%s: write called %#zx at %#jx\n",
 					    __func__, uiov->uio_resid, (uintmax_t)uiov->uio_offset);
