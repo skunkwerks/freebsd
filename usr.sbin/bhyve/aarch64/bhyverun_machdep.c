@@ -27,6 +27,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/endian.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -73,9 +74,31 @@ config_schema_merge_options_machdep(struct config_schema *schema)
 	    nitems(config_options_machdep));
 }
 
-/* Start of mem + 1M */
+/* Start of mem + 1M, or after a larger boot image */
 #define	FDT_BASE	0x100000
 #define	FDT_SIZE	(64 * 1024)
+
+/*
+ * The header of a Linux arm64 Image, as booted by U-Boot's booti.  The
+ * FreeBSD kernel.bin has one too.  image_size is the size of the image in
+ * memory, including its bss.
+ */
+struct booti_header {
+	uint32_t	code0;
+	uint32_t	code1;
+	uint64_t	text_offset;
+	uint64_t	image_size;
+	uint64_t	flags;
+	uint64_t	res2;
+	uint64_t	res3;
+	uint64_t	res4;
+	uint32_t	magic;
+	uint32_t	res5;
+};
+#define	BOOTI_MAGIC	0x644d5241	/* "ARM\x64" */
+
+/* The offset of the FDT from the start of high memory. */
+static vm_size_t fdt_offset = FDT_BASE;
 
 /* Start of lowmem + 64K */
 #define	UART_MMIO_BASE	0x10000
@@ -246,6 +269,7 @@ load_bootrom(struct vmctx *ctx, const char *path, uint64_t *elrp)
 	void *data, *gptr;
 	vm_paddr_t loadaddr;
 	off_t size;
+	uint64_t memsize;
 	int fd;
 
 	fd = open(path, O_RDONLY);
@@ -264,6 +288,24 @@ load_bootrom(struct vmctx *ctx, const char *path, uint64_t *elrp)
 		err(1, "mmap(%s)", path);
 	(void)close(fd);
 	memcpy(gptr, data, size);
+
+	/*
+	 * A kernel booted directly, such as a FreeBSD kernel.bin, is larger
+	 * than the 1MB below the FDT.  Put the FDT after the kernel and its
+	 * bss instead.
+	 */
+	memsize = size;
+	if ((size_t)size >= sizeof(struct booti_header)) {
+		const struct booti_header *hdr = data;
+
+		if (le32toh(hdr->magic) == BOOTI_MAGIC &&
+		    le64toh(hdr->image_size) > memsize)
+			memsize = le64toh(hdr->image_size);
+	}
+	if (memsize > FDT_BASE)
+		fdt_offset = roundup2(memsize, 2 * 1024 * 1024);
+	if (fdt_offset + FDT_SIZE > vm_get_highmem_size(ctx))
+		errx(1, "%s does not fit in guest memory", path);
 
 	if (munmap(data, size) != 0)
 		err(1, "munmap(%s)", path);
@@ -394,7 +436,7 @@ init_mmio_rtc(struct vmctx *ctx)
 static vm_paddr_t
 fdt_gpa(struct vmctx *ctx)
 {
-	return (vm_get_highmem_base(ctx) + FDT_BASE);
+	return (vm_get_highmem_base(ctx) + fdt_offset);
 }
 
 int
