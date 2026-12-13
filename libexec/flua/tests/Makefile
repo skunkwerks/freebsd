@@ -15,6 +15,7 @@ ${PACKAGE}FILES+=	lfs_symlinkattributes.lua
 ${PACKAGE}FILES+=	posix_examples.lua
 ${PACKAGE}FILES+=	posix_modules.lua
 ${PACKAGE}FILES+=	posix_socket.lua
+${PACKAGE}FILES+=	posix_socket_server.lua
 ${PACKAGE}FILES+=	posix_socket_errors.lua
 
 .include <bsd.test.mk>
