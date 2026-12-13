@@ -49,6 +49,19 @@ enum {
 	CMD_IF_REV = 5,
 };
 
+/*
+ * Optional override for the command execution timeout, in milliseconds.  A
+ * value of 0 (the default) leaves the timeout at the firmware-advertised
+ * value, or MLX5_CMD_TIMEOUT_MSEC when the firmware does not advertise one.
+ * On some platforms (e.g. NVIDIA GB10) firmware leaves certain commands
+ * unanswered, and a large timeout makes every such command stall the caller
+ * for the full duration; lowering it bounds that stall.
+ */
+static int mlx5_cmd_timeout_override;
+SYSCTL_INT(_hw_mlx5, OID_AUTO, cmd_timeout_ms,
+    CTLFLAG_RDTUN | CTLFLAG_NOFETCH, &mlx5_cmd_timeout_override, 0,
+    "Override the mlx5 command execution timeout (milliseconds; 0=firmware/automatic)");
+
 enum {
 	NUM_LONG_LISTS	  = 2,
 	NUM_MED_LISTS	  = 64,
@@ -1579,14 +1592,21 @@ mlx5_cmd_query_timeout(struct mlx5_core_dev *dev)
 	u32 iseg_to, msec;
 
 	iseg_to = ioread32be(&dev->iseg->cmd_exec_to);
-	if (iseg_to == 0)
-		return;
+	if (iseg_to != 0) {
+		msec = mlx5_cmd_timeout_to_msec(iseg_to);
+		if (msec != 0) {
+			cmd->tout_msec = msec;
+			mlx5_core_dbg(dev,
+			    "firmware command timeout is %u ms\n", msec);
+		}
+	}
 
-	msec = mlx5_cmd_timeout_to_msec(iseg_to);
-	if (msec != 0) {
-		cmd->tout_msec = msec;
+	/* An explicit operator override always wins. */
+	if (mlx5_cmd_timeout_override > 0) {
+		cmd->tout_msec = (u32)mlx5_cmd_timeout_override;
 		mlx5_core_dbg(dev,
-		    "firmware command timeout is %u ms\n", msec);
+		    "command timeout overridden to %d ms\n",
+		    mlx5_cmd_timeout_override);
 	}
 }
 EXPORT_SYMBOL(mlx5_cmd_query_timeout);
@@ -1601,6 +1621,7 @@ int mlx5_cmd_init(struct mlx5_core_dev *dev)
 
 	memset(cmd, 0, sizeof(*cmd));
 	cmd->tout_msec = MLX5_CMD_TIMEOUT_MSEC;
+	TUNABLE_INT_FETCH("hw.mlx5.cmd_timeout_ms", &mlx5_cmd_timeout_override);
 	cmd_if_rev = cmdif_rev_get(dev);
 	if (cmd_if_rev != CMD_IF_REV) {
 		mlx5_core_err(dev,
