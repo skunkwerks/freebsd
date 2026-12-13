@@ -152,6 +152,10 @@ register_metatable_sha256(lua_State *L)
 	lua_setfield(L, -2, "digest");			// meta tbl fn -- meta tbl
 	lua_pushcfunction(L, lua_sha256_hexdigest);	// meta tbl -- meta tbl fn
 	lua_setfield(L, -2, "hexdigest");		// meta tbl fn -- meta tbl
+	lua_pushinteger(L, SHA256_DIGEST_LENGTH);	// meta tbl -- meta tbl n
+	lua_setfield(L, -2, "digest_size");		// meta tbl n -- meta tbl
+	lua_pushinteger(L, SHA256_BLOCK_LENGTH);	// meta tbl -- meta tbl n
+	lua_setfield(L, -2, "block_size");		// meta tbl n -- meta tbl
 
 	/* Associate tbl with metatable */
 	lua_setfield(L, -2, "__index");			// meta tbl -- meta
