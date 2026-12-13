@@ -15,6 +15,8 @@ end
 
 local EAFNOSUPPORT = 47
 local ENOENT = 2
+local EINVAL = 22
+local EADDRINUSE = 48
 
 -- Failed syscalls return nil, strerror, errno
 local fd, msg, code = socket.socket(9999, socket.SOCK_STREAM)
@@ -31,6 +33,25 @@ check(ok == nil, "connect(nonexistent) did not return nil")
 check(type(msg) == "string", "connect(nonexistent) missing error message")
 check(code == ENOENT, "expected ENOENT (2), got " .. tostring(code))
 
+-- bind() into a directory that does not exist
+ok, msg, code = socket.bind(fd, { path = "nonexistent/dir/sock" })
+check(ok == nil, "bind(nonexistent/dir/sock) did not return nil")
+check(code == ENOENT, "bind: expected ENOENT (2), got " .. tostring(code))
+
+-- bind() to a path that is already a socket
+check(socket.bind(fd, { path = "taken.sock" }) == 0, "bind(taken.sock) failed")
+local fd2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ok, msg, code = socket.bind(fd2, { path = "taken.sock" })
+check(ok == nil, "second bind(taken.sock) did not return nil")
+check(code == EADDRINUSE,
+    "bind: expected EADDRINUSE (48), got " .. tostring(code))
+
+-- accept() on a socket that is not listening
+ok, msg, code = socket.accept(fd2)
+check(ok == nil, "accept(unlistened) did not return nil")
+check(code == EINVAL, "accept: expected EINVAL (22), got " .. tostring(code))
+check(unistd.close(fd2) == 0, "close(fd2) failed")
+
 -- Bad arguments raise errors
 local function raises(pattern, f, ...)
 	local ok, err = pcall(f, ...)
@@ -44,6 +65,11 @@ raises("only AF_UNIX is supported", socket.connect, fd,
 raises("needs a 'path'", socket.connect, fd, {})
 raises("path too long", socket.connect, fd, { path = string.rep("x", 1024) })
 raises("table expected", socket.connect, fd, "not a table")
+raises("only AF_UNIX is supported", socket.bind, fd,
+    { family = socket.AF_UNIX + 1, path = "x" })
+raises("needs a 'path'", socket.bind, fd, {})
+raises("number expected", socket.listen, "fd")
+raises("number expected", socket.accept)
 raises("number expected", socket.socket, "AF_UNIX", socket.SOCK_STREAM)
 
 check(unistd.close(fd) == 0, "close failed")

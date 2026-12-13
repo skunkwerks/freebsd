@@ -48,6 +48,17 @@ socket_body()
 	atf_check -s exit:0 -o inline:"ping\n" cat received
 }
 
+atf_test_case socket_server
+socket_server_head()
+{
+	atf_set "descr" "bind(), listen() and accept() a Unix stream socket"
+}
+socket_server_body()
+{
+	atf_check -s exit:0 ${FLUA} $(atf_get_srcdir)/posix_socket_server.lua
+	atf_check -s exit:0 test -S server.sock
+}
+
 atf_test_case socket_errors
 socket_errors_head()
 {
@@ -63,5 +74,6 @@ atf_init_test_cases()
 	atf_add_test_case modules
 	atf_add_test_case examples
 	atf_add_test_case socket
+	atf_add_test_case socket_server
 	atf_add_test_case socket_errors
 }
