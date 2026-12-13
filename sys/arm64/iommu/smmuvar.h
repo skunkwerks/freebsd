@@ -175,6 +175,12 @@ struct smmu_softc {
 	struct mtx			asid_set_mutex;
 	struct smmu_unit		unit;
 	uintptr_t			xref;
+	u_int				gerr_count;	/* GERROR interrupts */
+	u_int				cmdq_ill;	/* CERROR_ILL seen */
+	u_int				cmdq_ill_skip;	/* ... replaced by SYNC */
+	u_int				cmdq_abt;	/* CERROR_ABT seen */
+	u_int				cmdq_atc;	/* CERROR_ATC_INV_SYNC */
+	uint32_t			cmdq_ill_last;	/* CONS of last ILL */
 };
 
 MALLOC_DECLARE(M_SMMU);
