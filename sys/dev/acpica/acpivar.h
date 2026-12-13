@@ -646,6 +646,12 @@ int	acpi_iort_lookup_its_from_iwb(device_t dev, int *its_id);
 device_t	acpi_iort_get_iwb_dev(int iwb_id);
 int	acpi_iort_lookup_pci_id(device_t bus, device_t child, uintptr_t *devid);
 int	acpi_iort_alloc_msi(device_t bus, device_t child, int *count);
+#define	ACPI_IORT_SID_RMR	1
+#define	ACPI_IORT_SID_NAMED	2
+typedef void acpi_iort_sid_cb_t(void *arg, int kind, u_int sid, u_int count,
+    const char *name);
+int	acpi_iort_smmuv3_fw_sids(uint64_t smmu_base, acpi_iort_sid_cb_t *cb,
+	    void *arg);
 #endif
 
 int acpi_get_pld_info(struct sbuf *sb, uint8_t *pldbuf, size_t len);
