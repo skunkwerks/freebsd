@@ -1237,6 +1237,13 @@ struct mlx5_profile {
 
 enum {
 	MLX5_PCI_DEV_IS_VF		= 1 << 0,
+	/*
+	 * Device exposes a second PCI function that the firmware assigns the
+	 * same BAR0 as the first, with no spare window to move it to.  Only
+	 * the first function is usable, so skip the rest.  Seen on the GB10
+	 * (DGX Spark / Ascent GX10) ConnectX-7.
+	 */
+	MLX5_PCI_DEV_COLLIDING_FN	= 1 << 1,
 };
 
 enum {
