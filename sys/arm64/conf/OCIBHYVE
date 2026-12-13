@@ -1,0 +1,42 @@
+#
+# OCIBHYVE -- Kernel configuration file for FreeBSD/arm64 bhyve guests
+#	      that boot without a loader
+#
+# bhyve(8) can boot this kernel's kernel.bin directly as its boot ROM, with
+# no U-Boot and no loader.  That takes about 0.2s to init.  U-Boot and
+# loader.efi take nearly 3s.  Nothing loads modules, so the drivers a
+# guest needs are compiled in.  The kernel environment comes from bhyve's
+# fdt.bootargs, which must start with "FreeBSD:".  For example:
+#
+#    bhyve -s 0,hostbridge -s 1,virtio-9p,root=/path/to/root \
+#      -s 2,virtio-rnd -o console=stdio -o bootrom=kernel.bin \
+#      -o fdt.bootargs="FreeBSD:vfs.root.mountfrom=p9fs:root" -m 256M vm
+#
+# ocibhyve, an OCI runtime that runs each container in a bhyve VM, uses it
+# this way, with the container's root over virtio-9p.
+#
+# For more information on this file, please read the config(5) manual page,
+# and/or the handbook section on Kernel Configuration Files:
+#
+#    https://docs.freebsd.org/en/books/handbook/kernelconfig/#kernelconfig-config
+#
+
+include 	GENERIC
+include 	"std.nodebug"
+
+ident		OCIBHYVE
+
+# A root file system and volumes shared from the host over virtio-9p.
+options 	P9FS
+device		virtio_p9fs
+
+# Control and data channels to the host.
+device		virtio_console
+
+# Without a loader, nothing seeds the random device.  bhyve's virtio-rnd
+# does.  Without it, reads of /dev/random wait many seconds for entropy.
+device		virtio_random
+
+# Mounts a guest may need, normally loaded as modules.
+options 	NULLFS
+options 	FDESCFS
