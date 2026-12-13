@@ -63,7 +63,7 @@ vm_page_t vm_phys_alloc_contig(int domain, u_long npages, vm_paddr_t low,
     vm_paddr_t high, u_long alignment, vm_paddr_t boundary);
 int vm_phys_alloc_npages(int domain, int pool, int npages, vm_page_t ma[]);
 int vm_phys_alloc_npages_range(int domain, int npages, vm_paddr_t low,
-    vm_paddr_t high, vm_page_t ma[]);
+    vm_paddr_t high, int maxskip, vm_page_t ma[]);
 vm_page_t vm_phys_alloc_pages(int domain, int pool, int order);
 int vm_phys_domain_match(int prefer, vm_paddr_t low, vm_paddr_t high);
 void vm_phys_enqueue_contig(vm_page_t m, int pool, u_long npages);

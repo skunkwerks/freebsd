@@ -981,18 +981,22 @@ vm_phys_alloc_npages(int domain, int pool, int npages, vm_page_t ma[])
  * of the last one is returned to the free queues.  The allocated pages have
  * no valid pool field set.
  *
+ * If "maxskip" is non-zero, at most that many out-of-range blocks are passed
+ * over in each free list before the walk moves on to the next list, so that
+ * a range holding few free pages costs a bounded walk under the free lock.
+ *
  * The free page queues for the specified domain must be locked.
  */
 int
 vm_phys_alloc_npages_range(int domain, int npages, vm_paddr_t low,
-    vm_paddr_t high, vm_page_t ma[])
+    vm_paddr_t high, int maxskip, vm_page_t ma[])
 {
 	struct vm_freelist (*queues)[VM_NFREEPOOL][VM_NFREEORDER_MAX];
 	struct vm_freelist *fl;
 	struct vm_phys_seg *seg;
 	vm_page_t m, m_next;
 	vm_paddr_t pa;
-	int avail, end, i, oind, pind, segind;
+	int avail, end, i, oind, pind, segind, skipped;
 
 	KASSERT(domain >= 0 && domain < vm_ndomains,
 	    ("%s: domain %d is out of range", __func__, domain));
@@ -1016,13 +1020,18 @@ vm_phys_alloc_npages_range(int domain, int npages, vm_paddr_t low,
 			for (pind = vm_default_freepool; pind < VM_NFREEPOOL;
 			    pind++) {
 				fl = (*queues)[pind];
+				skipped = 0;
 				TAILQ_FOREACH_SAFE(m, &fl[oind].pl, plinks.q,
 				    m_next) {
 					pa = VM_PAGE_TO_PHYS(m);
 					if (pa < low || pa +
 					    ((vm_paddr_t)PAGE_SIZE << oind) >
-					    high)
+					    high) {
+						if (maxskip > 0 &&
+						    ++skipped >= maxskip)
+							break;
 						continue;
+					}
 					vm_freelist_rem(fl, m, oind);
 					vm_phys_finish_init(m, oind);
 					avail = i + (1 << oind);
