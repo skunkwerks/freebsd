@@ -133,6 +133,11 @@ The
 kernel configuration in
 .Pa sys/arm64/conf
 builds such a kernel.
+On amd64 the same configuration in
+.Pa sys/amd64/conf
+builds a kernel with those drivers for
+.Xr bhyveload 8 ,
+so it loads no modules.
 .Pp
 .Nm
 runs until the guest operating system reboots (if
