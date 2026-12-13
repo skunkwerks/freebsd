@@ -1930,12 +1930,13 @@ static int iwl_mld_rx_crypto(struct iwl_mld *mld,
 		if (!(status & IWL_RX_MPDU_STATUS_MIC_OK)) {
 #if defined(__FreeBSD__)
 			/*
-			 * !MIC_OK is also reported when the firmware holds
-			 * no key for the frame's key id (KEY_VALID clear),
-			 * see iwl_mld_rx_mgmt_prot().  Log the key id and PN
-			 * from the CCMP header so the two cases can be told
-			 * apart.  The device pads after the IV, so the IV
-			 * starts right after the 802.11 header.
+			 * !MIC_OK is also reported when the firmware holds no
+			 * key for the frame's key id (KEY_VALID clear), see
+			 * iwl_mld_rx_mgmt_prot().  Log the key id and PN from
+			 * the CCMP header so the two cases can be told apart.
+			 * The device pads after the IV, so the IV starts right
+			 * after the 802.11 header.  The key id lives in header
+			 * octets 6 and 7, not 3 as in the net80211 ivp.
 			 */
 			unsigned int hl = ieee80211_hdrlen(hdr->frame_control);
 			const u8 *iv = (const u8 *)hdr + hl;
@@ -1947,8 +1948,8 @@ static int iwl_mld_rx_crypto(struct iwl_mld *mld,
 				    "replay %d status 0x%08x\n",
 				    hdr->addr2, ":", hdr->addr1, ":",
 				    le16_to_cpu(hdr->frame_control),
-				    iv[3] >> 6, iv[7], iv[6], iv[5], iv[4],
-				    iv[1], iv[0],
+				    iv[7] >> 6, iv[1], iv[0], iv[5], iv[4],
+				    iv[3], iv[2],
 				    !!(status & IWL_RX_MPDU_STATUS_KEY_VALID),
 				    !!(status & IWL_RX_MPDU_STATUS_REPLAY_ERROR),
 				    status);
