@@ -1,0 +1,12 @@
+comment = "FreeBSD GENERIC kernel with IOMMU support ${KERNEL_FLAVOR}"
+
+desc = <<EOD
+The GENERIC-IOMMU kernel, GENERIC with the SMMUv3 driver and busdma IOMMU
+support (options IOMMU).  Devices are only translated when booted with
+hw.iommu.dma=1.  It is installed as /boot/kernel.GENERIC-IOMMU, select it
+with kernel="kernel.GENERIC-IOMMU" in loader.conf(5).
+EOD
+
+annotations {
+	set = kernels-generic-iommu
+}
