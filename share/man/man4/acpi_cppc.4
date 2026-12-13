@@ -1,0 +1,87 @@
+.\"-
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026 Dave Cottlehuber <dch@FreeBSD.org>
+.\"
+.Dd November 26, 2026
+.Dt ACPI_CPPC 4
+.Os
+.Sh NAME
+.Nm acpi_cppc
+.Nd ACPI Collaborative Processor Performance Control
+.Sh SYNOPSIS
+To compile this driver into the kernel,
+place the following lines in your
+kernel configuration file:
+.Bd -ragged -offset indent
+.Cd "device acpi"
+.Cd "device cpufreq"
+.Ed
+.Pp
+Alternatively, to load the driver as a
+module at boot time, place the following line in
+.Xr loader.conf 5 :
+.Bd -literal -offset indent
+acpi_cppc_load="YES"
+.Ed
+.Sh DESCRIPTION
+The
+.Nm
+driver controls CPU performance on systems whose firmware describes it
+with the ACPI
+.Li _CPC
+object (Collaborative Processor Performance Control, revision 2 or 3)
+instead of
+.Li _PSS .
+It attaches to every CPU device that has a
+.Li _CPC
+object, enables CPPC, requests a boot performance level, and offers
+absolute levels between the Lowest and Highest Performance values to
+.Xr cpufreq 4 ,
+so that
+.Va dev.cpu.N.freq
+and
+.Xr powerd 8
+work.
+.Pp
+Without a driver such firmware may leave the CPUs at the level it chose
+at boot.
+On the NVIDIA GB10 that is the lowest level, about a third of the
+nominal clock.
+.Pp
+Only registers in System Memory space and integer constants are
+supported.
+A
+.Li _CPC
+object whose Desired Performance register is in PCC or Functional Fixed
+Hardware space is ignored.
+Autonomous selection is not used.
+.Sh LOADER TUNABLES
+.Bl -tag -width indent
+.It Va hw.acpi.cppc.boot_perf
+Performance level requested when the driver attaches:
+.Cm nominal
+(the default),
+.Cm highest ,
+.Cm none
+(leave the firmware's request alone), or a number in the abstract
+performance scale of the platform.
+.El
+.Sh SEE ALSO
+.Xr acpi 4 ,
+.Xr cpufreq 4 ,
+.Xr powerd 8
+.Rs
+.%T "Advanced Configuration and Power Interface (ACPI) Specification"
+.%O "Section 8.4.6, Collaborative Processor Performance Control"
+.Re
+.Sh AUTHORS
+.An Dave Cottlehuber Aq Mt dch@FreeBSD.org
+.Sh BUGS
+.Xr cpufreq 4
+treats all CPUs as one frequency domain: setting
+.Va dev.cpu.N.freq
+on one CPU moves every CPU to its nearest level.
+On systems with two kinds of cores, such as the NVIDIA GB10, the two
+kinds have different level tables, so the result differs per kind.
+The boot request is made per CPU and is not affected.
