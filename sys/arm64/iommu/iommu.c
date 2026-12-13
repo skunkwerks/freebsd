@@ -37,6 +37,7 @@
 
 #include <sys/param.h>
 #include <sys/bus.h>
+#include <sys/callout.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/memdesc.h>
@@ -78,6 +79,33 @@ struct iommu_entry {
 	LIST_ENTRY(iommu_entry) next;
 };
 static LIST_HEAD(, iommu_entry) iommu_list = LIST_HEAD_INITIALIZER(iommu_list);
+
+/*
+ * Lazy unmap.  A busdma unload clears the PTEs at once but does not wait for
+ * the SMMU: its entries go on a per-domain list, and one sync completes a
+ * batch of them before their IOVA ranges are freed.  An IOVA range is never
+ * reused before that, but until then the device can still reach the old
+ * pages through a cached translation.  The batch is completed when it holds
+ * lazy_max entries or lazy_ms after its first entry, whichever comes first.
+ */
+static int iommu_lazy_unmap = 1;
+SYSCTL_INT(_hw_iommu, OID_AUTO, lazy_unmap, CTLFLAG_RWTUN,
+    &iommu_lazy_unmap, 0,
+    "Batch the waits of busdma unloads: one sync per batch");
+static u_int iommu_lazy_max = 256;
+SYSCTL_UINT(_hw_iommu, OID_AUTO, lazy_max, CTLFLAG_RWTUN,
+    &iommu_lazy_max, 0, "Entries that complete a lazy unmap batch");
+static u_int iommu_lazy_ms = 10;
+SYSCTL_UINT(_hw_iommu, OID_AUTO, lazy_ms, CTLFLAG_RWTUN,
+    &iommu_lazy_ms, 0, "Longest wait of a lazy unmap batch, in ms");
+static u_long iommu_lazy_flush_full, iommu_lazy_flush_timer;
+static u_long iommu_lazy_flush_entries;
+SYSCTL_ULONG(_hw_iommu, OID_AUTO, lazy_flush_full, CTLFLAG_RD,
+    &iommu_lazy_flush_full, 0, "Lazy unmap batches completed when full");
+SYSCTL_ULONG(_hw_iommu, OID_AUTO, lazy_flush_timer, CTLFLAG_RD,
+    &iommu_lazy_flush_timer, 0, "Lazy unmap batches completed by the timer");
+SYSCTL_ULONG(_hw_iommu, OID_AUTO, lazy_flush_entries, CTLFLAG_RD,
+    &iommu_lazy_flush_entries, 0, "Entries completed by lazy unmap batches");
 
 /* The mapped part of an entry: a chain entry is mapped up to map_end. */
 static iommu_gaddr_t
@@ -163,10 +191,16 @@ iommu_domain_alloc(struct iommu_unit *iommu)
 
 	iommu_domain_init(iommu, iodom, &domain_map_ops);
 	iodom->iommu = iommu;
+	TAILQ_INIT(&iodom->lazy_entries);
+	iodom->lazy_cnt = 0;
+	callout_init_mtx(&iodom->lazy_callout, &iodom->lock,
+	    CALLOUT_RETURNUNLOCKED);
 	iommu_gas_init_domain(iodom);
 
 	return (iodom);
 }
+
+static void iommu_domain_lazy_flush_locked(struct iommu_domain *iodom);
 
 static int
 iommu_domain_free(struct iommu_domain *iodom)
@@ -174,6 +208,11 @@ iommu_domain_free(struct iommu_domain *iodom)
 	struct iommu_unit *iommu;
 
 	iommu = iodom->iommu;
+
+	/* Complete the unloads still waiting before the ranges go away. */
+	callout_drain(&iodom->lazy_callout);
+	IOMMU_DOMAIN_LOCK(iodom);
+	iommu_domain_lazy_flush_locked(iodom);
 
 	IOMMU_LOCK(iommu);
 
@@ -450,41 +489,106 @@ iommu_domain_free_entry(struct iommu_map_entry *entry, bool free)
 		entry->flags = 0;
 }
 
+/*
+ * Complete a lazy batch: wait for the unmaps of every entry on the list, then free their IOVA ranges.  Called with the
+ * domain lock held, returns with it released.
+ */
+static void
+iommu_domain_lazy_flush_locked(struct iommu_domain *iodom)
+{
+	struct iommu_map_entries_tailq entries;
+	struct iommu_map_entry *entry, *entry1;
+	u_int n;
+
+	IOMMU_DOMAIN_ASSERT_LOCKED(iodom);
+	TAILQ_INIT(&entries);
+	TAILQ_SWAP(&iodom->lazy_entries, &entries, iommu_map_entry,
+	    dmamap_link);
+	n = iodom->lazy_cnt;
+	iodom->lazy_cnt = 0;
+	IOMMU_DOMAIN_UNLOCK(iodom);
+	if (TAILQ_EMPTY(&entries))
+		return;
+
+	/*
+	 * Every entry was unmapped, and its invalidation queued, before it
+	 * went on the list, so this sync is behind all of them in the
+	 * command queue.
+	 */
+	IOMMU_UNMAP_SYNC(iodom->iommu->dev, iodom);
+	atomic_add_long(&iommu_lazy_flush_entries, n);
+	TAILQ_FOREACH_SAFE(entry, &entries, dmamap_link, entry1) {
+		TAILQ_REMOVE(&entries, entry, dmamap_link);
+		iommu_domain_free_entry(entry, true);
+	}
+}
+
+static void
+iommu_domain_lazy_timeout(void *arg)
+{
+	struct iommu_domain *iodom;
+
+	iodom = arg;
+	if (iodom->lazy_cnt != 0)
+		atomic_add_long(&iommu_lazy_flush_timer, 1);
+	iommu_domain_lazy_flush_locked(iodom);
+}
+
 void
 iommu_domain_unload(struct iommu_domain *iodom,
     struct iommu_map_entries_tailq *entries, bool cansleep)
 {
 	struct iommu_map_entry *entry, *entry1;
 	struct iommu_unit *iommu;
+	iommu_gaddr_t size;
 	int error __diagused;
+	u_int n;
 
 	/*
 	 * Clear and invalidate every entry first and wait for the
 	 * invalidations once, then free the address ranges.  A load of an
 	 * mbuf chain is one entry per page, and a wait per entry (about 2 us
 	 * each on GB10) held a 200G NIC's completion thread to ~6 Gbit/s.
+	 * With lazy unmap the wait is shared by a batch of unloads.
 	 */
 	iommu = iodom->iommu;
+	n = 0;
 	TAILQ_FOREACH(entry, entries, dmamap_link) {
 		KASSERT((entry->flags & IOMMU_MAP_ENTRY_MAP) != 0,
 		    ("not mapped entry %p %p", iodom, entry));
-		if (iommu_entry_mapped_size(entry) == 0)
+		n++;
+		size = iommu_entry_mapped_size(entry);
+		if (size == 0)
 			continue;
-		error = IOMMU_UNMAP(iommu->dev, iodom, entry->start,
-		    iommu_entry_mapped_size(entry), IOMMU_UNMAP_NOSYNC);
+		error = IOMMU_UNMAP(iommu->dev, iodom, entry->start, size,
+		    IOMMU_UNMAP_NOSYNC);
 		KASSERT(error == 0, ("unmap %p error %d", iodom, error));
 	}
-	if (!TAILQ_EMPTY(entries))
-		IOMMU_UNMAP_SYNC(iommu->dev, iodom);
+	if (n == 0)
+		return;
+
+	if (atomic_load_int(&iommu_lazy_unmap) != 0) {
+		IOMMU_DOMAIN_LOCK(iodom);
+		TAILQ_CONCAT(&iodom->lazy_entries, entries, dmamap_link);
+		iodom->lazy_cnt += n;
+		if (iodom->lazy_cnt >= iommu_lazy_max) {
+			atomic_add_long(&iommu_lazy_flush_full, 1);
+			iommu_domain_lazy_flush_locked(iodom);
+			return;
+		}
+		if (!callout_pending(&iodom->lazy_callout))
+			callout_reset_sbt(&iodom->lazy_callout,
+			    SBT_1MS * MAX(iommu_lazy_ms, 1), 0,
+			    iommu_domain_lazy_timeout, iodom, 0);
+		IOMMU_DOMAIN_UNLOCK(iodom);
+		return;
+	}
+
+	IOMMU_UNMAP_SYNC(iommu->dev, iodom);
 	TAILQ_FOREACH_SAFE(entry, entries, dmamap_link, entry1) {
 		TAILQ_REMOVE(entries, entry, dmamap_link);
 		iommu_domain_free_entry(entry, true);
 	}
-
-	if (TAILQ_EMPTY(entries))
-		return;
-
-	panic("entries map is not empty");
 }
 
 int

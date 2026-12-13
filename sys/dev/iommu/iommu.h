@@ -31,6 +31,7 @@
 #ifndef _DEV_IOMMU_IOMMU_H_
 #define _DEV_IOMMU_IOMMU_H_
 
+#include <sys/_callout.h>
 #include <sys/_task.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
@@ -127,6 +128,10 @@ struct iommu_domain {
 	vm_paddr_t msi_phys;		/* (d) Arch-specific */
 	u_int flags;			/* (u) */
 	LIST_HEAD(, iommu_ctx) contexts;/* (u) */
+	struct iommu_map_entries_tailq lazy_entries; /* (d) Unmapped, not
+					   yet synced, IOVA still held */
+	u_int lazy_cnt;			/* (d) */
+	struct callout lazy_callout;	/* (d) */
 };
 
 struct iommu_ctx {
