@@ -81,6 +81,24 @@ SYSCTL_INT(_hw_mlx5, OID_AUTO, debug_mask, CTLFLAG_RWTUN,
     &mlx5_core_debug_mask, 0,
     "debug mask: 1 = dump cmd data, 2 = dump cmd exec time, 3 = both. Default=0");
 
+/*
+ * Skip the second function of adapters flagged MLX5_PCI_DEV_COLLIDING_FN.  The
+ * flag is a platform workaround, not a runtime test: its commands are never
+ * consumed by firmware, so attaching it only wastes boot time and leaves no
+ * usable interface.  Set to 0 to attach every function anyway, e.g. to test
+ * whether the BAR can be relocated.
+ *
+ * With this disabled the second function cannot succeed, because its BAR0 is
+ * assigned by firmware on top of function 0's and cannot be relocated.  So the
+ * driver must then let the parent bus refuse the overlapping range rather than
+ * touch MMIO, and refuse to attach when it is told the BAR is unusable (see
+ * mlx5_pci_init() via request_bar()) instead of panicking in PCI code.
+ */
+static int mlx5_skip_colliding_fn = 1;
+SYSCTL_INT(_hw_mlx5, OID_AUTO, skip_colliding_fn, CTLFLAG_RDTUN,
+    &mlx5_skip_colliding_fn, 0,
+    "Skip the second function of adapters that need the GB10 workaround (default 1)");
+
 #define MLX5_DEFAULT_PROF	2
 static int mlx5_prof_sel = MLX5_DEFAULT_PROF;
 SYSCTL_INT(_hw_mlx5, OID_AUTO, prof_sel, CTLFLAG_RWTUN,
@@ -311,19 +329,33 @@ static void mlx5_pci_disable_device(struct mlx5_core_dev *dev)
 	mutex_unlock(&dev->pci_status_mutex);
 }
 
-static int request_bar(struct pci_dev *pdev)
+static int request_bar(struct pci_dev *pdev, bool *refused)
 {
 	struct mlx5_core_dev *dev = pci_get_drvdata(pdev);
 	int err = 0;
 
+	*refused = false;
 	if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM)) {
 		mlx5_core_err(dev, "Missing registers BAR, aborting\n");
 		return -ENODEV;
 	}
 
 	err = pci_request_regions(pdev, DRIVER_NAME);
-	if (err)
-		mlx5_core_err(dev, "Couldn't get PCI resources, aborting\n");
+	if (err) {
+		/*
+		 * EBUSY specifically means the parent bus refused the BAR
+		 * because its range is already claimed by another device on
+		 * the same bus.  This is expected -- and fatal for the driver --
+		 * on platforms whose firmware assigns the same BAR0 to every
+		 * function and offers no window to relocate it (GB10
+		 * ConnectX-7).  There is nothing here to attach: without BAR0
+		 * no firmware command can complete.
+		 */
+		if (err == -EBUSY)
+			*refused = true;
+		mlx5_core_err(dev,
+		    "Couldn't get PCI resources (%d), aborting\n", err);
+	}
 
 	return err;
 }
@@ -935,6 +967,7 @@ mlx5_firmware_update(struct mlx5_core_dev *dev)
 static int mlx5_pci_init(struct mlx5_core_dev *dev, struct mlx5_priv *priv)
 {
 	struct pci_dev *pdev = dev->pdev;
+	bool refused;
 	int err;
 
 	pdev = dev->pdev;
@@ -952,9 +985,13 @@ static int mlx5_pci_init(struct mlx5_core_dev *dev, struct mlx5_priv *priv)
 		goto err_dbg;
 	}
 
-	err = request_bar(pdev);
+	err = request_bar(pdev, &refused);
 	if (err) {
-		mlx5_core_err(dev, "error requesting BARs, aborting\n");
+		if (refused)
+			mlx5_core_err(dev, "BAR refused as overlapping another "
+			    "function's, this function is unusable, aborting\n");
+		else
+			mlx5_core_err(dev, "error requesting BARs, aborting\n");
 		goto err_disable;
 	}
 
@@ -2195,10 +2232,14 @@ mlx5_pci_probe(device_t dev, const struct pci_device_id *id)
 	 */
 	if ((id->driver_data & MLX5_PCI_DEV_COLLIDING_FN) != 0 &&
 	    pci_get_function(dev) != 0) {
-		device_printf(dev,
-		    "skipping function %d: BAR0 collides with function 0\n",
-		    pci_get_function(dev));
-		return (ENXIO);
+		if (mlx5_skip_colliding_fn != 0) {
+			device_printf(dev,
+			    "skipping function %d: platform quirk, only function "
+			    "0 is usable on this adapter\n", pci_get_function(dev));
+			return (ENXIO);
+		}
+		/* Let init_one() try; it refuses if the BAR is refused. */
+		return (0);
 	}
 
 	return (0);
