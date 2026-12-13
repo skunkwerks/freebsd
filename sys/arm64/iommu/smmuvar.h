@@ -103,6 +103,8 @@ struct smmu_cmdq_entry {
 			uint16_t vmid;
 			vm_offset_t addr;
 			bool leaf;
+			uint8_t num;	/* range: 0 = not a range */
+			uint8_t scale;
 		} tlbi;
 		struct {
 			uint32_t sid;
@@ -188,6 +190,8 @@ struct smmu_softc {
 	u_int				cmdq_abt;	/* CERROR_ABT seen */
 	u_int				cmdq_atc;	/* CERROR_ATC_INV_SYNC */
 	uint32_t			cmdq_ill_last;	/* CONS of last ILL */
+	u_int				unmap_inv;	/* 0 page, 1 range, 2 asid */
+	u_int				unmap_asid_pages; /* asid above this */
 	uint64_t			tlbi_cmds;	/* TLBI commands sent */
 	uint64_t			sync_cmds;	/* CMD_SYNC sent */
 };
