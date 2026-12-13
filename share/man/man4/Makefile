@@ -541,6 +541,7 @@ MAN=	aac.4 \
 	safexcel.4 \
 	sbp.4 \
 	sbp_targ.4 \
+	sbsa_wdt.4 \
 	scc.4 \
 	sched_4bsd.4 \
 	sched_ule.4 \
