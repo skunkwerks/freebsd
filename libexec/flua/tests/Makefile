@@ -1,6 +1,7 @@
 PACKAGE=	tests
 
-ATF_TESTS_SH=	fetch
+ATF_TESTS_SH=	examples
+ATF_TESTS_SH+=	fetch
 ATF_TESTS_SH+=	lfs
 ATF_TESTS_SH+=	posix
 
