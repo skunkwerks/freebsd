@@ -1206,14 +1206,133 @@ smmu_sync_intr(void *arg)
 	return (FILTER_HANDLED);
 }
 
+static bool
+smmu_cmd_opcode_known(uint8_t op)
+{
+
+	switch (op) {
+	case CMD_PREFETCH_CONFIG:
+	case CMD_PREFETCH_ADDR:
+	case CMD_CFGI_STE:
+	case CMD_CFGI_STE_RANGE:
+	case CMD_CFGI_CD:
+	case CMD_CFGI_CD_ALL:
+	case CMD_TLBI_NH_ALL:
+	case CMD_TLBI_NH_ASID:
+	case CMD_TLBI_NH_VA:
+	case CMD_TLBI_NH_VAA:
+	case CMD_TLBI_EL2_ALL:
+	case CMD_TLBI_EL2_ASID:
+	case CMD_TLBI_EL2_VA:
+	case CMD_TLBI_EL2_VAA:
+	case CMD_TLBI_S12_VMALL:
+	case CMD_TLBI_S2_IPA:
+	case CMD_TLBI_NSNH_ALL:
+	case CMD_ATC_INV:
+	case CMD_SYNC:
+		return (true);
+	default:
+		return (false);
+	}
+}
+
+/*
+ * The command queue stops at CONS when a command fails, sets CMDQ_CONS.ERR
+ * and toggles GERROR.CMDQ_ERR.  It does not move again until software acks
+ * the error in GERRORN, so without this every later CMD_SYNC times out and
+ * every enqueuer eventually spins in smmu_cmdq_enqueue_cmd() waiting for
+ * space.  On ack the SMMU retries the command at CONS.
+ *
+ * For CERROR_ILL: if the slot now holds a known opcode the SMMU fetched it
+ * before our store landed, so retry it as is.  If the slot is still
+ * illegal, or the same slot fails twice, overwrite it with a CMD_SYNC (as
+ * Linux does) so the queue moves on.
+ *
+ * This runs as an interrupt filter, so it must not take sc_mtx (MTX_DEF).
+ * The slot at CONS is already published and no CPU writes it again until
+ * the queue wraps, which cannot happen while CONS is stuck.
+ */
+static void
+smmu_gerr_cmdq(struct smmu_softc *sc)
+{
+	struct smmu_queue *q;
+	uint64_t *slot;
+	uint32_t cons, prod, err;
+	uint8_t op;
+
+	q = &sc->cmdq;
+	cons = bus_read_4(sc->res[0], SMMU_CMDQ_CONS);
+	prod = bus_read_4(sc->res[0], SMMU_CMDQ_PROD);
+	err = (cons & CMDQ_CONS_ERR_M) >> CMDQ_CONS_ERR_S;
+	slot = (uint64_t *)((uint64_t)q->vaddr +
+	    Q_IDX(q, cons) * CMDQ_ENTRY_DWORDS * 8);
+	op = (slot[0] & CMD_QUEUE_OPCODE_M) >> CMD_QUEUE_OPCODE_S;
+
+	device_printf(sc->dev, "CMDQ error %u at cons %#x (prod %#x): "
+	    "slot %#jx %#jx\n", err, cons, prod, (uintmax_t)slot[0],
+	    (uintmax_t)slot[1]);
+
+	switch (err) {
+	case CMDQ_CERROR_ILL:
+		sc->cmdq_ill++;
+		if (smmu_cmd_opcode_known(op) &&
+		    (cons & ~CMDQ_CONS_ERR_M) != sc->cmdq_ill_last) {
+			device_printf(sc->dev, "CERROR_ILL: slot now holds "
+			    "opcode %#x, retrying\n", op);
+			sc->cmdq_ill_last = cons & ~CMDQ_CONS_ERR_M;
+			break;
+		}
+		device_printf(sc->dev, "CERROR_ILL: opcode %#x, replacing "
+		    "with CMD_SYNC\n", op);
+		sc->cmdq_ill_skip++;
+		slot[1] = 0;
+		slot[0] = (CMD_SYNC << CMD_QUEUE_OPCODE_S) | SYNC_0_MSH_IS |
+		    SYNC_0_MSIATTR_OIWB | SYNC_0_CS_SIG_SEV;
+		break;
+	case CMDQ_CERROR_ABT:
+		sc->cmdq_abt++;
+		device_printf(sc->dev, "CERROR_ABT: retrying fetch\n");
+		break;
+	case CMDQ_CERROR_ATC_INV_SYNC:
+		sc->cmdq_atc++;
+		device_printf(sc->dev, "CERROR_ATC_INV_SYNC: retrying\n");
+		break;
+	default:
+		break;
+	}
+	wmb();
+}
+
 static int
 smmu_gerr_intr(void *arg)
 {
 	struct smmu_softc *sc;
+	uint32_t gerror, gerrorn, active;
 
 	sc = arg;
 
-	device_printf(sc->dev, "SMMU Global Error\n");
+	gerror = bus_read_4(sc->res[0], SMMU_GERROR);
+	gerrorn = bus_read_4(sc->res[0], SMMU_GERRORN);
+	active = (gerror ^ gerrorn) & GERROR_ERR_MASK;
+	sc->gerr_count++;
+
+	device_printf(sc->dev, "SMMU Global Error: GERROR %#x GERRORN %#x "
+	    "active %#x\n", gerror, gerrorn, active);
+	if (active == 0)
+		return (FILTER_HANDLED);
+
+	if (active & GERROR_CMDQ_ERR)
+		smmu_gerr_cmdq(sc);
+	if (active & GERROR_SFM_ERR)
+		device_printf(sc->dev, "service failure mode\n");
+	if (active & (GERROR_EVTQ_ABT_ERR | GERROR_PRIQ_ABT_ERR))
+		device_printf(sc->dev, "queue write abort\n");
+	if (active & (GERROR_MSI_CMDQ_ABT_ERR | GERROR_MSI_EVTQ_ABT_ERR |
+	    GERROR_MSI_PRIQ_ABT_ERR | GERROR_MSI_GERROR_ABT_ERR))
+		device_printf(sc->dev, "MSI write abort\n");
+
+	/* Ack: make GERRORN equal GERROR for the errors we handled. */
+	bus_write_4(sc->res[0], SMMU_GERRORN, gerrorn ^ active);
 
 	return (FILTER_HANDLED);
 }
@@ -1685,6 +1804,27 @@ smmu_asid_free(struct smmu_softc *sc, int asid)
 /*
  * Device interface.
  */
+static void
+smmu_add_sysctls(struct smmu_softc *sc)
+{
+	struct sysctl_ctx_list *ctx;
+	struct sysctl_oid_list *child;
+
+	ctx = device_get_sysctl_ctx(sc->dev);
+	child = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "gerr_count", CTLFLAG_RD,
+	    &sc->gerr_count, 0, "Global error interrupts");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "cmdq_ill", CTLFLAG_RD,
+	    &sc->cmdq_ill, 0, "Command queue CERROR_ILL errors");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "cmdq_ill_skip", CTLFLAG_RD,
+	    &sc->cmdq_ill_skip, 0, "Illegal commands replaced by CMD_SYNC");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "cmdq_abt", CTLFLAG_RD,
+	    &sc->cmdq_abt, 0, "Command queue CERROR_ABT errors");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "cmdq_atc", CTLFLAG_RD,
+	    &sc->cmdq_atc, 0, "Command queue CERROR_ATC_INV_SYNC errors");
+}
+
 int
 smmu_attach(device_t dev)
 {
@@ -1730,6 +1870,8 @@ smmu_attach(device_t dev)
 		device_printf(dev, "Couldn't reset SMMU.\n");
 		return (ENXIO);
 	}
+
+	smmu_add_sysctls(sc);
 
 	return (0);
 }
