@@ -6254,7 +6254,7 @@ pci_reserve_map(device_t dev, device_t child, int type, int rid,
 	struct resource_list *rl = &dinfo->resources;
 	struct resource *res;
 	struct pci_map *pm;
-	uint16_t cmd;
+	uint16_t cmd, decode;
 	pci_addr_t map, testval;
 	int mapsize;
 
@@ -6356,29 +6356,29 @@ pci_reserve_map(device_t dev, device_t child, int type, int rid,
 		    count, rid, type, rman_get_start(res));
 
 	/* Disable decoding via the CMD register before updating the BAR */
+	decode = PCI_BAR_MEM(map) ? PCIM_CMD_MEMEN : PCIM_CMD_PORTEN;
 	cmd = pci_read_config(child, PCIR_COMMAND, 2);
-	pci_write_config(child, PCIR_COMMAND,
-	    cmd & ~(PCI_BAR_MEM(map) ? PCIM_CMD_MEMEN : PCIM_CMD_PORTEN), 2);
+	pci_write_config(child, PCIR_COMMAND, cmd & ~decode, 2);
 
-	map = rman_get_start(res);
 	/*
-	 * Restore the BAR register first: "map" is the bootstrap-time value of
-	 * the register and both it and "pm" outlive "res".  Then give the range
-	 * back so a later request can relocate it.
+	 * On refusal leave the BAR register at the value it had before (the
+	 * refused range must not be written to it) and leave decoding off: the
+	 * old value is typically the overlapping one firmware assigned, and a
+	 * driver may already have enabled decoding.  Then give the range back
+	 * so a later request can relocate it.
 	 *
 	 * Use pci_drop_reserved_map(), never resource_list_release(): by the
 	 * time the range can be given back "res" is either dead (the rman
 	 * returns it to its free pool) or the entry is RLE_RESERVED without
 	 * RLE_ALLOCATED, so both orders of release/delete panic.
 	 */
-	if (pci_check_overlap_bar(dev, child, type, map,
+	if (pci_check_overlap_bar(dev, child, type, rman_get_start(res),
 	    rman_get_end(res), true) != 0) {
-		pci_write_bar(child, pm, map);
 		pci_drop_reserved_map(rl, dev, child, res);
 		res = NULL;
-	} else {
-		pci_write_bar(child, pm, map);
+		goto out;
 	}
+	pci_write_bar(child, pm, rman_get_start(res));
 
 	/* Restore the original value of the CMD register */
 	pci_write_config(child, PCIR_COMMAND, cmd, 2);
