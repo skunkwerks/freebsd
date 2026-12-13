@@ -112,6 +112,7 @@
 #include <arm64/iommu/iommu_pmap.h>
 
 #include <machine/bus.h>
+#include <machine/cpufunc.h>
 
 #ifdef FDT
 #include <dev/fdt/fdt_common.h>
@@ -988,6 +989,7 @@ smmu_init_cd(struct smmu_softc *sc, struct smmu_domain *domain)
 
 	/* Install the CD. */
 	ptr[0] = val;
+	cpu_dcache_wb_range(ptr, size);
 
 	return (0);
 }
