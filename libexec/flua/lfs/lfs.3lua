@@ -12,6 +12,7 @@
 .Nm link ,
 .Nm mkdir ,
 .Nm rmdir ,
+.Nm symlinkattributes ,
 .Nm touch ,
 .Nm unlock
 .Nd Lua filesystem operations module
@@ -45,6 +46,16 @@ If symlink is true, creates a symbolic link.
 Creates a new directory.
 .It Fn rmdir path
 Removes an empty directory.
+.It Fn symlinkattributes path [mode]
+Like
+.Fn attributes ,
+but does not follow symbolic links.
+If
+.Fa path
+is a symbolic link, the table also contains a
+.Dq target
+field with the contents of the link, which may also be requested with
+.Fa mode .
 .It Fn touch path [atime] [mtime]
 Sets access and modification times of a file.
 .It Fn unlock handle

@@ -54,6 +54,8 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
@@ -117,6 +119,10 @@
  *     permissions:    755
  *     nlink:  58283552
  *     uid:    1001
+ *
+ * lfs.symlinkattributes() is identical, but uses lstat(2) so that symbolic
+ * links are not followed.  For a link, the table also contains a "target"
+ * field holding the link's contents, as returned by readlink(2).
  */
 
 #define DIR_METATABLE "directory iterator metatable"
@@ -309,8 +315,44 @@ struct stat_members {
 };
 #undef PUSH_ENTRY
 
+/*
+ * Push the target of the symbolic link at path, or nil if it isn't a link.
+ * Returns the number of values pushed; 3 indicates an error triple.
+ */
 static int
-lua_attributes(lua_State *L)
+push_target(lua_State *L, const char *path, struct stat *sb)
+{
+#ifdef _STANDALONE
+	(void)path;
+	(void)sb;
+	lua_pushnil(L);
+	return 1;
+#else
+	char buf[PATH_MAX];
+	ssize_t len;
+
+	if (!S_ISLNK(sb->st_mode)) {
+		lua_pushnil(L);
+		return 1;
+	}
+
+	len = readlink(path, buf, sizeof(buf) - 1);
+	if (len == -1) {
+		lua_pushnil(L);
+		lua_pushfstring(L, "cannot read link '%s': %s", path,
+		    strerror(errno));
+		lua_pushinteger(L, errno);
+		return 3;
+	}
+	buf[len] = '\0';
+	lua_pushlstring(L, buf, len);
+	return 1;
+#endif
+}
+
+static int
+push_attributes(lua_State *L, int (*statfn)(const char *, struct stat *),
+    bool links)
 {
 	struct stat sb;
 	const char *path, *member;
@@ -325,7 +367,7 @@ lua_attributes(lua_State *L)
 		return 3;
 	}
 
-	rc = stat(path, &sb);
+	rc = statfn(path, &sb);
 	if (rc != 0) {
 		lua_pushnil(L);
 		lua_pushfstring(L,
@@ -337,6 +379,8 @@ lua_attributes(lua_State *L)
 
 	if (lua_isstring(L, 2)) {
 		member = lua_tostring(L, 2);
+		if (links && strcmp(member, "target") == 0)
+			return (push_target(L, path, &sb));
 		for (i = 0; i < nitems(members); i++) {
 			if (strcmp(members[i].name, member) != 0)
 				continue;
@@ -358,10 +402,32 @@ lua_attributes(lua_State *L)
 		members[i].push(L, &sb);
 		lua_rawset(L, -3);
 	}
+
+	if (links && S_ISLNK(sb.st_mode)) {
+		lua_pushstring(L, "target");
+		rc = push_target(L, path, &sb);
+		if (rc != 1)
+			return rc;
+		lua_rawset(L, -3);
+	}
 	return 1;
 }
 
+static int
+lua_attributes(lua_State *L)
+{
+
+	return (push_attributes(L, stat, false));
+}
+
 #ifndef _STANDALONE
+static int
+lua_symlinkattributes(lua_State *L)
+{
+
+	return (push_attributes(L, lstat, true));
+}
+
 #define	lfs_mkdir_impl(path)	(mkdir((path), \
     S_IRUSR | S_IWUSR | S_IXUSR | S_IRGRP | S_IWGRP | S_IXGRP | \
     S_IROTH | S_IXOTH))
@@ -430,6 +496,7 @@ static const struct luaL_Reg fslib[] = {
 #ifndef _STANDALONE
 	REG_SIMPLE(mkdir),
 	REG_SIMPLE(rmdir),
+	REG_SIMPLE(symlinkattributes),
 #endif
 	{ NULL, NULL },
 };
