@@ -45,6 +45,7 @@ CONFS=	DAEMON \
 	mdconfig \
 	mdconfig2 \
 	msgs \
+	netdump \
 	netif \
 	netoptions \
 	netwait \
