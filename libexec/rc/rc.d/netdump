@@ -1,0 +1,51 @@
+#!/bin/sh
+#
+#
+
+# PROVIDE: netdump
+# REQUIRE: NETWORKING
+# KEYWORD: nojail
+
+. /etc/rc.subr
+
+name="netdump"
+desc="Configure netdump(4) once networking is available"
+rcvar="netdump_enable"
+start_cmd="netdump_start"
+stop_cmd="netdump_stop"
+
+netdump_start()
+{
+	if [ -z "${netdump_flags}" ]; then
+		warn "netdump_flags is not set."
+		return 1
+	fi
+	# Insert at the head of the dump device list so that netdump is
+	# preferred and any device configured by dumpdev remains a
+	# fallback.
+	/sbin/dumpon -i 0 ${netdump_flags} || return 1
+	netdump_list
+}
+
+netdump_stop()
+{
+	if [ -z "${netdump_flags}" ]; then
+		warn "netdump_flags is not set."
+		return 1
+	fi
+	/sbin/dumpon -r ${netdump_flags} || return 1
+	netdump_list
+}
+
+netdump_list()
+{
+	check_startmsgs && echo "Kernel dump devices: $(/sbin/dumpon -l)"
+	return 0
+}
+
+load_rc_config $name
+
+# doesn't make sense to run in a svcj: config setting
+netdump_svcj="NO"
+
+run_rc_command "$1"
