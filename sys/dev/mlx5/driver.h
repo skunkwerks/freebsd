@@ -350,6 +350,12 @@ struct mlx5_cmd {
 	struct cmd_msg_cache cache;
 	int checksum_disabled;
 	struct mlx5_cmd_stats stats[MLX5_CMD_OP_MAX];
+	/*
+	 * Command execution timeout in milliseconds.  Defaults to
+	 * MLX5_CMD_TIMEOUT_MSEC and is overridden with the value advertised
+	 * by firmware in the initialization segment (cmd_exec_to), if any.
+	 */
+	u32		tout_msec;
 };
 
 struct mlx5_port_caps {
@@ -978,6 +984,7 @@ static inline u32 mlx5_base_mkey(const u32 key)
 }
 
 int mlx5_cmd_init(struct mlx5_core_dev *dev);
+void mlx5_cmd_query_timeout(struct mlx5_core_dev *dev);
 void mlx5_cmd_cleanup(struct mlx5_core_dev *dev);
 void mlx5_cmd_use_events(struct mlx5_core_dev *dev);
 void mlx5_cmd_use_polling(struct mlx5_core_dev *dev);
