@@ -4,11 +4,11 @@
 # noble/: Ubuntu 24.04 arm64 debs (glibc 2.39, libstdc++, loader, vulkaninfo, glvnd, X11).
 set -eu
 R=$(cd "$(dirname "$0")" && pwd); cd "$R"
-RUN=$R/../nvidia-smi/NVIDIA-Linux-aarch64-580.178.04.run
-[ "$(sha256 -q "$RUN")" = ef59ec5d24850e12d6f7550ec1f7cf84db53a84ce9c63eb3ba55ef5ed0c4f049 ] || { echo bad installer; exit 1; }
+RUN=$R/../nvidia-smi/NVIDIA-Linux-aarch64-595.112.13.run
+[ "$(sha256 -q "$RUN")" = 4e838b1796db0e453185bbf17f0d2a733b4753fef624a6cd1e75b67387d6be33 ] || { echo bad installer; exit 1; }
 if [ ! -d nv ]; then
   rm -rf nv.new; mkdir nv.new
-  tail -n +1186 "$RUN" > nv.zst; tar -C nv.new -xf nv.zst; rm nv.zst
+  tail -n +1189 "$RUN" > nv.zst; tar -C nv.new -xf nv.zst; rm nv.zst
   mv nv.new nv
 fi
 M=http://ports.ubuntu.com/ubuntu-ports
