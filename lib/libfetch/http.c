@@ -1550,7 +1550,19 @@ http_request(struct url *URL, const char *op, struct url_stat *us,
 	struct url *purl, const char *flags)
 {
 
-	return (http_request_body(URL, op, us, purl, flags, NULL, NULL));
+	return (http_request_body(URL, op, us, purl, flags, NULL, NULL, 0));
+}
+
+/*
+ * Check to see if this header has name as its key
+ */
+static int
+http_header_is(const char *hdr, const char *name)
+{
+	size_t len;
+
+	len = strlen(name);
+	return (strncasecmp(hdr, name, len) == 0 && hdr[len] == ':');
 }
 
 /*
@@ -1561,8 +1573,8 @@ http_request(struct url *URL, const char *op, struct url_stat *us,
  */
 FILE *
 http_request_body(struct url *URL, const char *op, struct url_stat *us,
-	struct url *purl, const char *flags, const char *content_type,
-	const char *body)
+	struct url *purl, const char *flags, const char *const *headers,
+	const void *body, size_t body_len)
 {
 	char timebuf[80];
 	char hbuf[MAXHOSTNAMELEN + 7], *host;
@@ -1579,7 +1591,8 @@ http_request_body(struct url *URL, const char *op, struct url_stat *us,
 	http_headerbuf_t headerbuf;
 	http_auth_challenges_t server_challenges;
 	http_auth_challenges_t proxy_challenges;
-	size_t body_len;
+	const char *const *hp;
+	int have_accept, have_referer, have_ua;
 
 	/* The following calls don't allocate anything */
 	init_http_headerbuf(&headerbuf);
@@ -1598,6 +1611,32 @@ http_request_body(struct url *URL, const char *op, struct url_stat *us,
 
 	/* try the provided URL first */
 	url = URL;
+
+	/*
+	 * Caller-supplied headers are sent verbatim, so insist that each
+	 * one is a single "Name: value" line and not one of the headers
+	 * derived from the request itself.
+	 */
+	have_accept = have_referer = have_ua = 0;
+	for (hp = headers; hp != NULL && *hp != NULL; hp++) {
+		p = strchr(*hp, ':');
+		if (p == NULL || p == *hp || strpbrk(*hp, "\r\n") != NULL ||
+		    http_header_is(*hp, "Host") ||
+		    http_header_is(*hp, "Connection") ||
+		    http_header_is(*hp, "Content-Length") ||
+		    http_header_is(*hp, "Transfer-Encoding")) {
+			errno = EINVAL;
+			fetch_syserr();
+			conn = NULL;
+			goto ouch;
+		}
+		if (http_header_is(*hp, "Accept"))
+			have_accept = 1;
+		else if (http_header_is(*hp, "Referer"))
+			have_referer = 1;
+		else if (http_header_is(*hp, "User-Agent"))
+			have_ua = 1;
+	}
 
 	n = MAX_REDIRECT;
 	i = 0;
@@ -1721,21 +1760,26 @@ http_request_body(struct url *URL, const char *op, struct url_stat *us,
 			clean_http_auth_params(&aparams);
 		}
 
-		/* other headers */
-		if ((p = getenv("HTTP_ACCEPT")) != NULL) {
+		/* other headers, unless the caller supplied them */
+		if (have_accept) {
+			/* sent with the caller's headers below */
+		} else if ((p = getenv("HTTP_ACCEPT")) != NULL) {
 			if (*p != '\0')
 				http_cmd(conn, "Accept: %s", p);
 		} else {
 			http_cmd(conn, "Accept: */*");
 		}
-		if ((p = getenv("HTTP_REFERER")) != NULL && *p != '\0') {
+		if (!have_referer &&
+		    (p = getenv("HTTP_REFERER")) != NULL && *p != '\0') {
 			if (strcasecmp(p, "auto") == 0)
 				http_cmd(conn, "Referer: %s://%s%s",
 				    url->scheme, host, url->doc);
 			else
 				http_cmd(conn, "Referer: %s", p);
 		}
-		if ((p = getenv("HTTP_USER_AGENT")) != NULL) {
+		if (have_ua) {
+			/* sent with the caller's headers below */
+		} else if ((p = getenv("HTTP_USER_AGENT")) != NULL) {
 			/* no User-Agent if defined but empty */
 			if  (*p != '\0')
 				http_cmd(conn, "User-Agent: %s", p);
@@ -1748,16 +1792,15 @@ http_request_body(struct url *URL, const char *op, struct url_stat *us,
 			http_cmd(conn, "Range: bytes=%lld-", (long long)url->offset);
 		http_cmd(conn, "Connection: close");
 
-		if (body) {
-			body_len = strlen(body);
+		for (hp = headers; hp != NULL && *hp != NULL; hp++)
+			http_cmd(conn, "%s", *hp);
+
+		if (body != NULL)
 			http_cmd(conn, "Content-Length: %zu", body_len);
-			if (content_type != NULL)
-				http_cmd(conn, "Content-Type: %s", content_type);
-		}
 
 		http_cmd(conn, "");
 
-		if (body)
+		if (body != NULL && body_len > 0)
 			fetch_write(conn, body, body_len);
 
 		/*
@@ -1971,6 +2014,11 @@ http_request_body(struct url *URL, const char *op, struct url_stat *us,
 			DEBUGF("redirect with no new location\n");
 			break;
 		}
+		/* do not hand the caller's headers to a different host */
+		if (strcasecmp(loc->host, url->host) != 0) {
+			headers = NULL;
+			have_accept = have_referer = have_ua = 0;
+		}
 		if (url != URL)
 			fetchFreeURL(url);
 		url = loc;
@@ -2122,7 +2170,31 @@ FILE *
 fetchReqHTTP(struct url *URL, const char *method, const char *flags,
 	const char *content_type, const char *body)
 {
+	const char *headers[2] = { NULL, NULL };
+	char *ct = NULL;
+	FILE *f;
+
+	if (content_type != NULL && body != NULL) {
+		if (asprintf(&ct, "Content-Type: %s", content_type) == -1) {
+			fetch_syserr();
+			return (NULL);
+		}
+		headers[0] = ct;
+	}
+	f = fetchReqHTTPHeaders(URL, method, flags, headers, body,
+	    body != NULL ? strlen(body) : 0);
+	free(ct);
+	return (f);
+}
+
+/*
+ * As above, with arbitrary request headers and an explicit body length
+ */
+FILE *
+fetchReqHTTPHeaders(struct url *URL, const char *method, const char *flags,
+	const char *const *headers, const void *body, size_t body_len)
+{
 
 	return (http_request_body(URL, method, NULL, http_get_proxy(URL, flags),
-	    flags, content_type, body));
+	    flags, headers, body, body_len));
 }
