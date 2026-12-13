@@ -46,6 +46,21 @@ After the boot (check `make -f Makefile.dgx status`: root must be `dgx-1`):
 A crash, or any later reboot, returns to the previous boot environment. To keep a working
 one: `doas bectl activate <name>`.
 
+## vLLM
+
+vLLM runs from the Spark community container, unpacked as a Linuxulator root (no docker). The
+scripts are in `linux/` and are not driven by the Makefile:
+
+    sh tools/tools/dgx/linux/fetch-vllm-image.sh      # eugr/spark-vllm-b12x into ~/src/vllm-root
+    sh tools/tools/dgx/linux/vllmroot.sh CMD [ARGS]   # run CMD in that root, on the GPU
+    sh tools/tools/dgx/linux/vllm-qwen38.sh           # vllm serve, model card settings
+
+`vllmroot.sh` needs the modules loaded, `nvidia-uvm.ko` included, and the driver repository's
+CUDA shim (`W=`). It puts NVIDIA's Linux libcuda into the root, mounts `/proc`, `/sys`, `/dev`
+and `~/models` (read-only, at `/models`) under it and runs the command as root in a chroot.
+It preloads `uring_emu.so`, built from `linux/uring_emu.c` inside the root on first use: the
+Linuxulator has no io_uring, and the checkpoint loader of this vLLM reads through liburing.
+
 ## Rules
 
 - Modules are never loaded at boot. `load` does it by hand, and writes `sysctl -a` and
@@ -73,6 +88,13 @@ freed; fixed in the driver repository): `nvleak.d` (DTrace accounting of the dri
 allocations), `leaktrace.sh` (runs a command under it and records `vmstat -m` around it) and
 `cuda_bigalloc.c` (one large `cuMemAlloc`; a Linux arm64 program, built by hand against the
 Ubuntu root and not by the Makefile).
+
+vLLM (2026-11-25): PyTorch in the container root sees the GPU and `vllm serve` answers
+`/v1/chat/completions` with a 0.5B model (about 160 tokens/s), with `uring_emu.so` preloaded.
+`uring_emu_test` passes. `vllm-qwen38.sh` has not been run yet: no load of the 96 GiB
+checkpoint, and so no use of the io_uring stand-in by vLLM itself. `fetch-vllm-image.sh` and
+`vllmroot.sh` ran from `~/ai/spark/tmp` before they were moved here; of the copies in the
+tree only `vllmroot.sh` was run again.
 
 Known gaps: a base boot environment without `nvrm-info` gets it copied in by `be`, which is
 untested; the WITNESS lock order reversal per Linux process is still reported; the model
