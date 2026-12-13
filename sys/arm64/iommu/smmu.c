@@ -2070,6 +2070,9 @@ smmu_add_sysctls(struct smmu_softc *sc)
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "unmap_asid_pages", CTLFLAG_RW,
 	    &sc->unmap_asid_pages, 0,
 	    "unmap_inv=2: invalidate the whole ASID above this many pages");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "dma_wb", CTLFLAG_RW,
+	    &smmu_pmap_dma_wb, 0,
+	    "Map DMA pages Normal WB instead of Device-nGnRnE (all SMMUs)");
 	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "tlbi_cmds", CTLFLAG_RD,
 	    &sc->tlbi_cmds, 0, "TLBI_NH_VA/ASID commands queued");
 	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "sync_cmds", CTLFLAG_RD,
@@ -2129,6 +2132,12 @@ smmu_attach(device_t dev)
 	getenv_uint("hw.smmu.map_tlbi", &sc->map_tlbi);
 	getenv_uint("hw.smmu.unmap_inv", &sc->unmap_inv);
 	getenv_uint("hw.smmu.unmap_asid_pages", &sc->unmap_asid_pages);
+	getenv_uint("hw.smmu.dma_wb", &smmu_pmap_dma_wb);
+	if (smmu_pmap_dma_wb && (sc->features & SMMU_FEATURE_COHERENCY) == 0) {
+		/* WB DMA mappings need a coherent SMMU; the setting is global. */
+		device_printf(dev, "not coherent, DMA mappings Device-nGnRnE\n");
+		smmu_pmap_dma_wb = 0;
+	}
 	smmu_add_sysctls(sc);
 
 	return (0);
