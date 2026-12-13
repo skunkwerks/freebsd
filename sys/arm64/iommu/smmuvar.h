@@ -181,6 +181,8 @@ struct smmu_softc {
 	u_int				cmdq_abt;	/* CERROR_ABT seen */
 	u_int				cmdq_atc;	/* CERROR_ATC_INV_SYNC */
 	uint32_t			cmdq_ill_last;	/* CONS of last ILL */
+	uint64_t			tlbi_cmds;	/* TLBI commands sent */
+	uint64_t			sync_cmds;	/* CMD_SYNC sent */
 };
 
 MALLOC_DECLARE(M_SMMU);
