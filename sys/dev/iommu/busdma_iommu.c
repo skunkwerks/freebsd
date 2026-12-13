@@ -567,6 +567,95 @@ iommu_bus_dmamem_free(bus_dma_tag_t dmat, void *vaddr, bus_dmamap_t map1)
 	iommu_bus_dmamap_destroy(dmat, map1);
 }
 
+/*
+ * Map the whole buffer as one IOVA range and cut it into segments that obey
+ * maxsegsz and boundary, instead of one IOVA allocation (and one IOMMU map,
+ * unmap and invalidation) per segment.  A tag with maxsegsz = boundary =
+ * PAGE_SIZE (nvme) otherwise costs a map, an unmap and two synchronous
+ * invalidations per 4 KiB page.  Returns EAGAIN to fall back to the per-segment
+ * path when the segments would not fit or one range cannot be allocated.
+ */
+static int iommu_dmamap_coalesce = 1;
+SYSCTL_INT(_hw_iommu, OID_AUTO, dmamap_coalesce, CTLFLAG_RWTUN,
+    &iommu_dmamap_coalesce, 0,
+    "Map each busdma load as one IOVA range split into segments");
+
+static bus_size_t
+iommu_seg_len(const struct bus_dma_tag_common *c, iommu_gaddr_t a,
+    bus_size_t len)
+{
+	bus_size_t bnd;
+
+	if (len > c->maxsegsz)
+		len = c->maxsegsz;
+	if (c->boundary != 0) {
+		bnd = c->boundary - (a & (c->boundary - 1));
+		if (len > bnd)
+			len = bnd;
+	}
+	return (len);
+}
+
+static int
+iommu_bus_dmamap_load_coalesced(struct bus_dma_tag_iommu *tag,
+    struct bus_dmamap_iommu *map, vm_page_t *ma, int offset, bus_size_t buflen,
+    int flags, bus_dma_segment_t *segs, int *segp,
+    struct iommu_map_entries_tailq *entries)
+{
+	struct bus_dma_tag_common c;
+	struct iommu_map_entry *entry;
+	iommu_gaddr_t a, end;
+	bus_size_t len;
+	int error, e_flags, nseg, seg;
+
+	/*
+	 * Worst-case segment count: the IOVA start is only known after the
+	 * allocation, so assume the first segment is cut short by boundary.
+	 */
+	if (tag->common.boundary == 0)
+		nseg = howmany(buflen, tag->common.maxsegsz);
+	else
+		nseg = (howmany(buflen, tag->common.boundary) + 1) *
+		    howmany(tag->common.boundary, MIN(tag->common.maxsegsz,
+		    tag->common.boundary));
+	seg = *segp;
+	if (seg + nseg >= tag->common.nsegments)
+		return (EAGAIN);
+
+	/* Placement (alignment, low/highaddr) from the tag; no segment limits. */
+	c = tag->common;
+	c.boundary = 0;
+	c.maxsegsz = BUS_SPACE_MAXSIZE;
+	e_flags = IOMMU_MAP_ENTRY_READ |
+	    ((flags & BUS_DMA_NOWRITE) == 0 ? IOMMU_MAP_ENTRY_WRITE : 0);
+	error = iommu_gas_map(tag->ctx->domain, &c, buflen, offset, e_flags,
+	    map->cansleep ? IOMMU_MF_CANWAIT : 0, ma, &entry);
+	if (error != 0)
+		return (EAGAIN);
+	KASSERT((entry->flags & IOMMU_MAP_ENTRY_MAP) != 0,
+	    ("entry %p missing IOMMU_MAP_ENTRY_MAP", entry));
+	KASSERT(entry->end - entry->start >= offset + buflen,
+	    ("coalesced entry %p too short: 0x%jx < 0x%jx", entry,
+	    (uintmax_t)(entry->end - entry->start),
+	    (uintmax_t)(offset + buflen)));
+	TAILQ_INSERT_TAIL(entries, entry, dmamap_link);
+
+	a = entry->start + offset;
+	end = a + buflen;
+	while (a < end) {
+		seg++;
+		KASSERT(seg < tag->common.nsegments,
+		    ("coalesced load: seg %d nsegments %d", seg,
+		    tag->common.nsegments));
+		len = iommu_seg_len(&tag->common, a, end - a);
+		segs[seg].ds_addr = a;
+		segs[seg].ds_len = len;
+		a += len;
+	}
+	*segp = seg;
+	return (0);
+}
+
 static int
 iommu_bus_dmamap_load_something1(struct bus_dma_tag_iommu *tag,
     struct bus_dmamap_iommu *map, vm_page_t *ma, int offset, bus_size_t buflen,
@@ -582,6 +671,12 @@ iommu_bus_dmamap_load_something1(struct bus_dma_tag_iommu *tag,
 	KASSERT(offset < IOMMU_PAGE_SIZE, ("offset %d", offset));
 	if (segs == NULL)
 		segs = tag->segments;
+	if (iommu_dmamap_coalesce && buflen > tag->common.maxsegsz) {
+		error = iommu_bus_dmamap_load_coalesced(tag, map, ma, offset,
+		    buflen, flags, segs, segp, entries);
+		if (error != EAGAIN)
+			return (error);
+	}
 	ctx = tag->ctx;
 	domain = ctx->domain;
 	e_flags = IOMMU_MAP_ENTRY_READ |
