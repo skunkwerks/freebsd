@@ -1,0 +1,112 @@
+.\"
+.\" Copyright (c) 2024 FreeBSD
+.\"
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.Dd October 6, 2026
+.Dt LPOSIX 3lua
+.Os
+.Sh NAME
+.Nm posix.fnmatch ,
+.Nm posix.libgen ,
+.Nm posix.stdlib ,
+.Nm posix.sys.stat ,
+.Nm posix.sys.utsname ,
+.Nm posix.sys.wait ,
+.Nm posix.unistd
+.Nd Lua POSIX interface module
+.Sh DESCRIPTION
+The
+.Nm lposix
+module provides POSIX system call bindings for Lua programs.
+.Ss Modules Available
+.Bl -tag -width indent
+.It Va posix.fnmatch
+Pattern matching functions.
+.Bl -bullet -compact
+.It
+.Fn fnmatch pattern string flags
+.El
+.It Va posix.libgen
+Path name operations.
+.Bl -bullet -compact
+.It
+.Fn basename path
+.It
+.Fn dirname path
+.El
+.It Va posix.stdlib
+Standard library functions.
+.Bl -bullet -compact
+.It
+.Fn realpath path
+.El
+.It Va posix.sys.stat
+File status operations.
+.Bl -bullet -compact
+.It
+.Fn chmod path mode
+.El
+.It Va posix.sys.utsname
+System name information.
+.Bl -bullet -compact
+.It
+.Fn uname
+.El
+.It Va posix.sys.wait
+Process wait operations.
+.Bl -bullet -compact
+.It
+.Fn wait
+.El
+.It Va posix.unistd
+POSIX operating system API.
+.Bl -bullet -compact
+.It
+.Fn _exit status
+.It
+.Fn chown path uid gid
+.It
+.Fn close fd
+.It
+.Fn dup2 oldfd newfd
+.It
+.Fn execp file argv
+.It
+.Fn fork
+.It
+.Fn getpid
+.It
+.Fn pipe
+.It
+.Fn read fd count
+.It
+.Fn write fd data
+.El
+.El
+.Sh EXAMPLES
+Get system information:
+.Bd -literal -offset indent
+local posix = require "posix"
+local info = posix.sys.utsname.uname()
+print(info.sysname, info.release)
+.Ed
+.Pp
+Create a child process:
+.Bd -literal -offset indent
+local pid = posix.unistd.fork()
+if pid == 0 then
+    -- child process
+    posix.unistd._exit(0)
+else
+    -- parent process
+    posix.sys.wait.wait()
+end
+.Ed
+.Sh SEE ALSO
+.Xr flua 1
+.Sh AUTHORS
+The
+.Nm
+man page was written by
+.An FreeBSD
