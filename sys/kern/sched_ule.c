@@ -337,6 +337,22 @@ static int __read_mostly always_steal = 0;
 static int __read_mostly trysteal_limit = 2;
 
 /*
+ * Asymmetric CPU capacity (big.LITTLE, e.g. GB10: 10 Cortex-X925 + 10
+ * Cortex-A725 in one flat topology group).  Without it a busy thread stays
+ * on whatever core it last ran on, and a single-threaded job can spend
+ * minutes on a little core while big cores sit idle.  With prefer_big set,
+ * timeshare threads are placed on an idle CPU of the highest capacity first,
+ * and a thread that uses a full slice on a lower-capacity CPU re-picks its
+ * CPU at the slice end if a highest-capacity CPU it may run on is idle.
+ */
+static int __read_mostly sched_prefer_big = 1;
+static bool __read_mostly sched_asym;
+static u_int __read_mostly sched_cpu_cap[MAXCPU];
+static cpuset_t __read_mostly sched_bigcpus;
+static u_long sched_big_picks;
+static u_long sched_big_slicemig;
+
+/*
  * One thread queue per processor.
  */
 static struct tdq __read_mostly *balance_tdq;
@@ -1425,6 +1441,93 @@ SCHED_STAT_DEFINE(pickcpu_local, "Migrated to current cpu");
 SCHED_STAT_DEFINE(pickcpu_migration, "Selection may have caused migration");
 SCHED_STAT_DEFINE(pickcpu_onecpu, "Cpuset allows a single cpu");
 
+/*
+ * Is a highest-capacity CPU that td may run on idle right now?  Lockless,
+ * a hint only: sched_pickcpu() makes the real choice.
+ */
+static bool
+sched_big_idle(struct thread *td)
+{
+	cpuset_t bmask;
+	struct tdq *tdq;
+	int cpu;
+
+	CPU_AND(&bmask, &td->td_cpuset->cs_mask, &sched_bigcpus);
+	CPU_FOREACH_ISSET(cpu, &bmask) {
+		tdq = TDQ_CPU(cpu);
+		if (atomic_load_char(&tdq->tdq_lowpri) >= PRI_MIN_IDLE &&
+		    atomic_load_int(&tdq->tdq_load) == 0)
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * Relative CPU capacity, 1024 for the fastest core class.  Unknown cores
+ * get 1024, so a machine of unknown cores stays symmetric.
+ */
+static u_int
+sched_cpu_capacity(int cpu)
+{
+#if defined(__aarch64__)
+	u_int midr;
+
+	midr = pcpu_find(cpu)->pc_midr;
+	if (CPU_IMPL(midr) != CPU_IMPL_ARM)
+		return (1024);
+	switch (CPU_PART(midr)) {
+	case CPU_PART_CORTEX_X925:
+		return (1024);
+	case CPU_PART_CORTEX_A725:	/* GB10: 2.8 against 3.9 GHz, lower IPC */
+		return (560);
+	default:
+		return (1024);
+	}
+#else
+	return (1024);
+#endif
+}
+
+static void
+sched_capacity_init(void *dummy __unused)
+{
+	u_int cap, maxcap;
+	int cpu;
+
+	maxcap = 0;
+	CPU_FOREACH(cpu) {
+		cap = sched_cpu_capacity(cpu);
+		sched_cpu_cap[cpu] = cap;
+		maxcap = max(maxcap, cap);
+	}
+	CPU_ZERO(&sched_bigcpus);
+	CPU_FOREACH(cpu) {
+		if (sched_cpu_cap[cpu] == maxcap)
+			CPU_SET(cpu, &sched_bigcpus);
+		else
+			sched_asym = true;
+	}
+	if (sched_asym && bootverbose)
+		printf("ULE: asymmetric CPU capacity, %d CPUs of capacity %u\n",
+		    CPU_COUNT(&sched_bigcpus), maxcap);
+}
+SYSINIT(sched_capacity, SI_SUB_SMP, SI_ORDER_ANY, sched_capacity_init, NULL);
+
+static int
+sysctl_kern_sched_ule_bigcpus(SYSCTL_HANDLER_ARGS)
+{
+	struct sbuf sb;
+	int error, cpu;
+
+	sbuf_new_for_sysctl(&sb, NULL, 64, req);
+	CPU_FOREACH(cpu)
+		sbuf_printf(&sb, "%s%d:%u", cpu == 0 ? "" : " ", cpu,
+		    sched_cpu_cap[cpu]);
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
 static int
 sched_pickcpu(struct thread *td, int flags)
 {
@@ -1482,7 +1585,9 @@ sched_pickcpu(struct thread *td, int flags)
 	 */
 	if (THREAD_CAN_SCHED(td, ts->ts_cpu) &&
 	    atomic_load_char(&tdq->tdq_lowpri) >= PRI_MIN_IDLE &&
-	    SCHED_AFFINITY(ts, CG_SHARE_L2)) {
+	    SCHED_AFFINITY(ts, CG_SHARE_L2) &&
+	    !(sched_asym && sched_prefer_big &&
+	    !CPU_ISSET(ts->ts_cpu, &sched_bigcpus))) {
 		if (cg->cg_flags & CG_FLAG_THREAD) {
 			/* Check all SMT threads for being idle. */
 			for (cpu = cg->cg_first; cpu <= cg->cg_last; cpu++) {
@@ -1499,6 +1604,24 @@ sched_pickcpu(struct thread *td, int flags)
 		} else {
 			SCHED_STAT_INC(pickcpu_idle_affinity);
 			return (ts->ts_cpu);
+		}
+	}
+	/*
+	 * Asymmetric capacity: an idle CPU of the highest capacity first.
+	 */
+	if (sched_asym && sched_prefer_big &&
+	    td->td_priority > PRI_MAX_ITHD) {
+		cpuset_t bmask;
+
+		CPU_AND(&bmask, mask, &sched_bigcpus);
+		if (!CPU_EMPTY(&bmask)) {
+			cpu = sched_lowest(cpu_top, &bmask,
+			    max(td->td_priority, PRI_MAX_TIMESHARE), INT_MAX,
+			    ts->ts_cpu, TD_IS_RUNNING(td));
+			if (cpu >= 0) {
+				atomic_add_long(&sched_big_picks, 1);
+				return (cpu);
+			}
 		}
 	}
 llc:
@@ -2847,6 +2970,15 @@ sched_clock(struct thread *td, int cnt)
 		} else {
 			ast_sched_locked(td, TDA_SCHED);
 			td->td_flags |= TDF_SLICEEND;
+#ifdef SMP
+			if (sched_asym && sched_prefer_big &&
+			    smp_started != 0 &&
+			    !CPU_ISSET(PCPU_GET(cpuid), &sched_bigcpus) &&
+			    THREAD_CAN_MIGRATE(td) && sched_big_idle(td)) {
+				td->td_flags |= TDF_PICKCPU;
+				atomic_add_long(&sched_big_slicemig, 1);
+			}
+#endif
 		}
 	}
 }
@@ -3559,6 +3691,19 @@ SYSCTL_INT(_kern_sched_ule, OID_AUTO, trysteal_limit, CTLFLAG_RWTUN,
 SYSCTL_INT(_kern_sched_ule, OID_AUTO, always_steal, CTLFLAG_RWTUN,
     &always_steal, 0,
     "Always run the stealer from the idle thread");
+SYSCTL_INT(_kern_sched_ule, OID_AUTO, prefer_big, CTLFLAG_RWTUN,
+    &sched_prefer_big, 0,
+    "With asymmetric CPU capacity, place threads on idle highest-capacity CPUs first");
+SYSCTL_BOOL(_kern_sched_ule, OID_AUTO, asym, CTLFLAG_RD, &sched_asym, 0,
+    "CPU capacities differ");
+SYSCTL_PROC(_kern_sched_ule, OID_AUTO, capacity,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    sysctl_kern_sched_ule_bigcpus, "A", "CPU:capacity");
+SYSCTL_ULONG(_kern_sched_ule, OID_AUTO, big_picks, CTLFLAG_RD,
+    &sched_big_picks, 0, "Threads placed on an idle highest-capacity CPU");
+SYSCTL_ULONG(_kern_sched_ule, OID_AUTO, big_slicemig, CTLFLAG_RD,
+    &sched_big_slicemig, 0,
+    "Slice-end re-picks from a lower-capacity CPU");
 #endif
 
 DECLARE_SCHEDULER("ULE");
