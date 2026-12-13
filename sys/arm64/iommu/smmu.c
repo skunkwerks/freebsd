@@ -2062,6 +2062,8 @@ smmu_add_sysctls(struct smmu_softc *sc)
 	    &sc->cmdq_atc, 0, "Command queue CERROR_ATC_INV_SYNC errors");
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "features", CTLFLAG_RD,
 	    &sc->features, 0, "SMMU_FEATURE_* bits (0x8000 range invalidation)");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "map_tlbi", CTLFLAG_RW,
+	    &sc->map_tlbi, 0, "TLBI each page and sync on map (old behaviour)");
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "unmap_inv", CTLFLAG_RW,
 	    &sc->unmap_inv, 0,
 	    "Unmap invalidation: 0 per page, 1 range (RIL), 2 range or ASID");
@@ -2121,8 +2123,10 @@ smmu_attach(device_t dev)
 	}
 
 	/* New invalidation behaviour by default; the tunables undo it. */
+	sc->map_tlbi = 0;
 	sc->unmap_inv = 1;
 	sc->unmap_asid_pages = 512;
+	getenv_uint("hw.smmu.map_tlbi", &sc->map_tlbi);
 	getenv_uint("hw.smmu.unmap_inv", &sc->unmap_inv);
 	getenv_uint("hw.smmu.unmap_asid_pages", &sc->unmap_asid_pages);
 	smmu_add_sysctls(sc);
@@ -2208,11 +2212,19 @@ smmu_map(device_t dev, struct iommu_domain *iodom,
 		error = smmu_pmap_enter(&domain->p, va, pa, prot, 0);
 		if (error)
 			return (error);
-		smmu_tlbi_va(sc, va, domain->asid);
+		if (sc->map_tlbi)
+			smmu_tlbi_va(sc, va, domain->asid);
 		va += PAGE_SIZE;
 	}
 
-	smmu_sync(sc);
+	/*
+	 * An invalid -> valid change needs no invalidation: the SMMU does not
+	 * cache faulting walks, smmu_pmap_enter() ends with dsb(ishst), and
+	 * the IOVA was invalidated and synced at unmap before it was freed.
+	 * dev.smmu.N.map_tlbi=1 (or hw.smmu.map_tlbi) restores the old TLBIs.
+	 */
+	if (sc->map_tlbi)
+		smmu_sync(sc);
 
 	return (0);
 }
