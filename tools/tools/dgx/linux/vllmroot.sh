@@ -34,11 +34,23 @@ if [ ! -e $R/opt/shim/uring_emu.so ] || [ $S/uring_emu.c -nt $R/opt/shim/uring_e
     doas mkdir -p $R/opt/shim/src && doas cp $S/uring_emu.c $R/opt/shim/src/ &&
     doas chroot $R /usr/bin/cc -O2 -fPIC -shared -pthread -o /opt/shim/uring_emu.so /opt/shim/src/uring_emu.c || exit 1
 fi
+# the image's own environment (docker would set it; "env -i" below drops it): everything in the image
+# config except what this script sets itself.  Values with white space are skipped (NVIDIA_REQUIRE_CUDA).
+imgenv=; wd=/
+if [ -r $D/config.json ]; then
+    imgenv=$(python3 -I -c '
+import json, sys
+c = json.load(open(sys.argv[1]))["config"]
+skip = ("PATH", "LD_LIBRARY_PATH", "LIBRARY_PATH", "NVIDIA_REQUIRE_CUDA", "NVIDIA_VISIBLE_DEVICES", "HOME", "USER", "TERM", "LANG")
+print(" ".join(e for e in c.get("Env", []) if e.split("=", 1)[0] not in skip and not any(ch.isspace() for ch in e)))
+' $D/config.json)
+    wd=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["config"].get("WorkingDir") or "/")' $D/config.json)
+fi
 extra=; [ -n "${VLLM_ENV_FILE:-}" ] && extra=$(grep -v '^#' $VLLM_ENV_FILE | tr '\n' ' ')
-exec doas chroot ${VLLM_CHROOT_USER:+-u $VLLM_CHROOT_USER} $R /usr/bin/env -i HOME=/root USER=root TERM=${TERM:-dumb} LANG=C.UTF-8 \
+exec doas chroot ${VLLM_CHROOT_USER:+-u $VLLM_CHROOT_USER} $R /usr/bin/env -i -C $wd $imgenv HOME=/root USER=root TERM=${TERM:-dumb} LANG=C.UTF-8 \
     PATH=/workspace/vllm:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64 \
-    LIBRARY_PATH=/usr/local/nvidia/lib64 \
+    LIBRARY_PATH=/usr/local/nvidia/lib64:/usr/local/cuda/lib64/stubs \
     LD_PRELOAD=/opt/shim/shim.so:/opt/shim/uring_emu.so SHIM_MMAP_MIN_ADDR=/root/.cache/sa/mmap_min_addr.txt \
     SHIM_COMM=/root/.cache/sa/comm.txt SHIM_ABSTRACT_DIR=/root/.cache/sa \
     NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
