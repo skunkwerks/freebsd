@@ -1,0 +1,12 @@
+/*
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Dave Cottlehuber <dch@FreeBSD.org>
+ */
+
+comment = "GENERIC kernel with IOMMU support (metapackage)"
+
+desc = <<EOD
+This metapackage installs the GENERIC-IOMMU kernel, GENERIC with the
+SMMUv3 driver and busdma IOMMU support.  It is not part of the kernels set.
+EOD
