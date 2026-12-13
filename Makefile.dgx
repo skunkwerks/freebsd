@@ -169,7 +169,7 @@ be: be-check
 	doas bectl mount ${BE} ${MNT}
 .if defined(KERNEL)
 	cd ${.CURDIR} && doas ${KENV} make installkernel DESTDIR=${MNT} KERNCONF=GENERIC \
-	    INSTKERNNAME=kernel.patched ALLOW_PKGBASE_INSTALLKERNEL=yes
+	    ALLOW_PKGBASE_INSTALLKERNEL=yes
 .endif
 	doas install -o root -g wheel -m 555 ${KOS:S,^,${STAGE}/boot/modules/,} ${MNT}/boot/modules/
 	doas kldxref ${MNT}/boot/modules
@@ -177,12 +177,12 @@ be: be-check
 	    doas install -m 444 ${STAGE}/usr/local/lib/libnvrm.so.1 ${MNT}/usr/lib/ && \
 	    doas install -m 555 ${STAGE}/usr/local/bin/nvrm-info ${MNT}/usr/sbin/; }
 	doas sysrc -f ${MNT}/etc/rc.conf netdump_enable=NO dumpdev=/dev/gpt/swap0
-	@for l in 'kernel="kernel.patched"' 'kern.panic_reboot_wait_time="5"' \
+	@for l in 'kern.panic_reboot_wait_time="5"' \
 	    'debug.debugger_on_panic="0"' 'hw.nvidia.registry.EnableGpuFirmware="1"' \
 	    'gb10smmu.mode="2"' 'hw.nvidiadrm.modeset="1"'; do \
 	    grep -qxF "$$l" ${MNT}/boot/loader.conf || echo "$$l" | doas tee -a ${MNT}/boot/loader.conf; done
 	@mkdir -p ${NOTES}; { echo "# ${BE} from ${BASEBE}, $$(date -u +%FT%TZ)"; \
-	    sha256 ${MNT}/boot/kernel.patched/kernel ${KOS:S,^,${MNT}/boot/modules/,}; } \
+	    sha256 ${MNT}/boot/kernel/kernel ${KOS:S,^,${MNT}/boot/modules/,}; } \
 	    | tee ${NOTES}/be-${BE}.sha256
 	doas bectl umount ${BE}
 	@echo "staged ${BE}. Next: make -f Makefile.dgx arm BE=${BE}"
