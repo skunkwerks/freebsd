@@ -79,6 +79,21 @@ struct iort_named_component
 	char                    DeviceName[32]; /* Path of namespace object */
 };
 
+/*
+ * Reserved Memory Range node: the stream IDs in its ID mappings must keep
+ * reaching the listed physical ranges 1:1 while the OS sets up the SMMU.
+ */
+struct iort_rmr_region {
+	uint64_t		base;
+	uint64_t		length;
+};
+
+struct iort_rmr {
+	UINT32			flags;
+	u_int			nregions;
+	struct iort_rmr_region	*regions;
+};
+
 struct iort_iwb
 {
     UINT64 BaseAddress;
@@ -111,6 +126,7 @@ struct iort_node {
 		ACPI_IORT_SMMU_V3		smmu_v3;
 		struct iort_named_component	named_comp;
 		struct iort_iwb			iwb;
+		struct iort_rmr			rmr;
 	} data;
 };
 
@@ -120,6 +136,7 @@ static TAILQ_HEAD(, iort_node) smmu_nodes = TAILQ_HEAD_INITIALIZER(smmu_nodes);
 static TAILQ_HEAD(, iort_node) its_groups = TAILQ_HEAD_INITIALIZER(its_groups);
 static TAILQ_HEAD(, iort_node) named_nodes = TAILQ_HEAD_INITIALIZER(named_nodes);
 static TAILQ_HEAD(, iort_node) iwb_nodes = TAILQ_HEAD_INITIALIZER(iwb_nodes);
+static TAILQ_HEAD(, iort_node) rmr_nodes = TAILQ_HEAD_INITIALIZER(rmr_nodes);
 
 static int
 iort_entry_get_id_mapping_index(struct iort_node *node)
@@ -334,6 +351,9 @@ iort_add_nodes(ACPI_IORT_NODE *node_entry, u_int node_offset)
 	ACPI_IORT_NAMED_COMPONENT *named_comp;
 	struct iort_node *node;
 	ACPI_IORT_IWB *iwb;
+	ACPI_IORT_RMR *rmr;
+	ACPI_IORT_RMR_DESC *desc;
+	u_int i;
 
 	node = malloc(sizeof(*node), M_DEVBUF, M_WAITOK | M_ZERO);
 	node->type =  node_entry->Type;
@@ -389,6 +409,27 @@ iort_add_nodes(ACPI_IORT_NODE *node_entry, u_int node_offset)
 
 		iort_copy_data(node, node_entry);
 		TAILQ_INSERT_TAIL(&iwb_nodes, node, next);
+		break;
+	case ACPI_IORT_NODE_RMR:
+		rmr = (ACPI_IORT_RMR *)node_entry->NodeData;
+		node->data.rmr.flags = rmr->Flags;
+		node->data.rmr.nregions = rmr->RmrCount;
+		node->data.rmr.regions = mallocarray(rmr->RmrCount,
+		    sizeof(struct iort_rmr_region), M_DEVBUF,
+		    M_WAITOK | M_ZERO);
+		desc = ACPI_ADD_PTR(ACPI_IORT_RMR_DESC, node_entry,
+		    rmr->RmrOffset);
+		for (i = 0; i < rmr->RmrCount; i++, desc++) {
+			node->data.rmr.regions[i].base = desc->BaseAddress;
+			node->data.rmr.regions[i].length = desc->Length;
+			printf("ACPI: IORT: RMR @%#x region %u: %#jx-%#jx, "
+			    "flags %#x\n", node_offset, i,
+			    (uintmax_t)desc->BaseAddress,
+			    (uintmax_t)(desc->BaseAddress + desc->Length - 1),
+			    rmr->Flags);
+		}
+		iort_copy_data(node, node_entry);
+		TAILQ_INSERT_TAIL(&rmr_nodes, node, next);
 		break;
 	default:
 		printf("ACPI: IORT: Dropping unhandled type %u\n",
@@ -454,6 +495,9 @@ iort_post_process_mappings(void)
 	TAILQ_FOREACH(node, &iwb_nodes, next)
 		for (i = 0; i < node->nentries; i++)
 			iort_resolve_node(&node->entries.mappings[i], FALSE);
+	TAILQ_FOREACH(node, &rmr_nodes, next)
+		for (i = 0; i < node->nentries; i++)
+			iort_resolve_node(&node->entries.mappings[i], TRUE);
 }
 
 /*
@@ -735,6 +779,56 @@ acpi_iort_map_named_smmuv3(const char *devname, u_int rid, uint64_t *xref,
 	*xref = smmu->BaseAddress;
 
 	return (0);
+}
+
+static int
+iort_foreach_smmuv3_sid(struct iort_node *node, uint64_t smmu_base, int kind,
+    acpi_iort_sid_cb_t *cb, void *arg)
+{
+	struct iort_map_entry *entry;
+	u_int count;
+	int i, n;
+
+	n = 0;
+	entry = node->entries.mappings;
+	for (i = 0; i < node->nentries; i++, entry++) {
+		if (entry->out_node == NULL ||
+		    entry->out_node->type != ACPI_IORT_NODE_SMMU_V3 ||
+		    entry->out_node->data.smmu_v3.BaseAddress != smmu_base)
+			continue;
+		if ((entry->flags & ACPI_IORT_ID_SINGLE_MAPPING) != 0)
+			count = 1;
+		else
+			count = entry->end - entry->base + 1;
+		cb(arg, kind, entry->outbase, count,
+		    kind == ACPI_IORT_SID_NAMED ?
+		    node->data.named_comp.DeviceName : NULL);
+		n++;
+	}
+	return (n);
+}
+
+/*
+ * Report the stream IDs on the SMMUv3 at smmu_base that need a stream table
+ * entry before the SMMU is enabled: those of RMR nodes (ACPI_IORT_SID_RMR,
+ * must keep an identity mapping) and those of named components
+ * (ACPI_IORT_SID_NAMED, which get no bus_dma context on ACPI).  Returns the
+ * number of ranges reported.
+ */
+int
+acpi_iort_smmuv3_fw_sids(uint64_t smmu_base, acpi_iort_sid_cb_t *cb, void *arg)
+{
+	struct iort_node *node;
+	int n;
+
+	n = 0;
+	TAILQ_FOREACH(node, &rmr_nodes, next)
+		n += iort_foreach_smmuv3_sid(node, smmu_base,
+		    ACPI_IORT_SID_RMR, cb, arg);
+	TAILQ_FOREACH(node, &named_nodes, next)
+		n += iort_foreach_smmuv3_sid(node, smmu_base,
+		    ACPI_IORT_SID_NAMED, cb, arg);
+	return (n);
 }
 
 static struct iort_node *

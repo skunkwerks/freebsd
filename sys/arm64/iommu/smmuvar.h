@@ -175,6 +175,13 @@ struct smmu_softc {
 	struct mtx			asid_set_mutex;
 	struct smmu_unit		unit;
 	uintptr_t			xref;
+	struct smmu_cd			*ident_cd;	/* IORT RMR identity */
+	uint16_t			ident_asid;
+	u_int				nrsv;
+	struct {
+		u_int			sid;
+		u_int			count;
+	}				rsv[8];		/* IORT RMR SIDs */
 	u_int				gerr_count;	/* GERROR interrupts */
 	u_int				cmdq_ill;	/* CERROR_ILL seen */
 	u_int				cmdq_ill_skip;	/* ... replaced by SYNC */
