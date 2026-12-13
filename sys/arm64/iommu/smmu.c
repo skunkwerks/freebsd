@@ -1052,6 +1052,15 @@ smmu_init_cd_ttb(struct smmu_softc *sc, uint16_t asid, vm_paddr_t ttb,
 	val |= CD0_EPD1; /* Disable TT1 */
 	val |= ((64 - sc->ias) << CD0_T0SZ_S);
 	val |= CD0_IPS_48BITS;
+	/*
+	 * Walk TT0 as Normal WB Inner Shareable, like the STE/CD fetches and
+	 * queues (CR1, STE1_S1C*).  smmu_pmap writes PTEs through cacheable
+	 * memory without cleaning them, so NC walks see them only if the
+	 * interconnect happens to snoop NC device reads.
+	 * hw.smmu.cd_walk_wb=0 restores the old NC/NSH walk attributes.
+	 */
+	if (sc->cd_walk_wb && (sc->features & SMMU_FEATURE_COHERENCY) != 0)
+		val |= CD0_IR0_WBC_RWA | CD0_OR0_WBC_RWA | CD0_SH0_IS;
 
 	paddr = ttb & CD1_TTB0_M;
 	KASSERT(paddr == ttb, ("bad allocation 1"));
@@ -2062,6 +2071,8 @@ smmu_add_sysctls(struct smmu_softc *sc)
 	    &sc->cmdq_atc, 0, "Command queue CERROR_ATC_INV_SYNC errors");
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "features", CTLFLAG_RD,
 	    &sc->features, 0, "SMMU_FEATURE_* bits (0x8000 range invalidation)");
+	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "cd_walk_wb", CTLFLAG_RD,
+	    &sc->cd_walk_wb, 0, "TT0 walks WB/IS (tunable hw.smmu.cd_walk_wb)");
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "map_tlbi", CTLFLAG_RW,
 	    &sc->map_tlbi, 0, "TLBI each page and sync on map (old behaviour)");
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "unmap_inv", CTLFLAG_RW,
@@ -2118,6 +2129,10 @@ smmu_attach(device_t dev)
 		device_printf(dev, "Couldn't allocate strtab.\n");
 		return (ENXIO);
 	}
+
+	/* Read before smmu_reset(): it may already build CDs. */
+	sc->cd_walk_wb = 1;
+	getenv_uint("hw.smmu.cd_walk_wb", &sc->cd_walk_wb);
 
 	error = smmu_reset(sc);
 	if (error) {
