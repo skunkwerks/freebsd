@@ -1,4 +1,4 @@
-PACKAGE=	flua
+PACKAGE?=	flua
 
 SHLIBDIR?=	${LIBDIR}/flua
 
