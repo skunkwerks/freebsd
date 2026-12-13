@@ -33,6 +33,7 @@
  * SUCH DAMAGE.
  */
 
+#include <ctype.h>
 #include <err.h>
 #include <errno.h>
 #include <stdio.h>
@@ -80,6 +81,22 @@ chomp(char *str)
 		return;
 	if (str[len - 1] == '\n')
 		str[len - 1] = 0;
+}
+
+/*
+ * Strip leading and trailing whitespace
+ */
+static char *
+trim_ws(char *str)
+{
+	char *end;
+
+	while (isspace((unsigned char)*str))
+		str++;
+	end = str + strlen(str);
+	while (end > str && isspace((unsigned char)end[-1]))
+		*--end = '\0';
+	return (str);
 }
 
 /*
@@ -174,12 +191,15 @@ parse_conf(const char *config_path)
 		if (strchr(line, '#'))
 			*strchr(line, '#') = 0;
 
-		data = line;
+		data = trim_ws(line);
 		word = strsep(&data, EQS);
 
 		/* Ignore empty lines */
 		if (word == NULL || *word == 0)
 			continue;
+
+		if (data != NULL)
+			data = trim_ws(data);
 
 		if (data != NULL && *data != 0)
 			data = strdup(data);
