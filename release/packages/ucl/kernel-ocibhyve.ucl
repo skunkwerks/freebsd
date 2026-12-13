@@ -1,0 +1,13 @@
+comment = "FreeBSD kernel for OCI container guests ${KERNEL_FLAVOR}"
+
+desc = <<EOD
+The OCIBHYVE kernel, for OCI containers that run as bhyve guests.  It boots
+without a loader, so what a guest needs is built in: p9fs and virtio for a
+root shared from the host, and nullfs and fdescfs.  Its modules are shared
+with the guest, which loads them over virtio-9p.  It is installed as
+/boot/kernel.OCIBHYVE.
+EOD
+
+annotations {
+	set = kernels-ocibhyve
+}

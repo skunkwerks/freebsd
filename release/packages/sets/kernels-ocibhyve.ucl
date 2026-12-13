@@ -1,0 +1,13 @@
+/*
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 Dave Cottlehuber <dch@FreeBSD.org>
+ */
+
+comment = "Kernel for OCI container guests (metapackage)"
+
+desc = <<EOD
+This metapackage installs the OCIBHYVE kernel, for OCI containers that run
+as bhyve guests.  It is not part of the kernels set, as it is only of use
+inside such a guest.
+EOD
