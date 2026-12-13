@@ -57,6 +57,8 @@ struct iommu_map_entry {
 	iommu_gaddr_t last;		/* Greatest end in subtree */
 	iommu_gaddr_t free_down;	/* Max free space below the
 					   current R/B tree node */
+	iommu_gaddr_t map_end;		/* IOMMU_MAP_ENTRY_CHAIN: end of
+					   the mapped part */
 	u_int flags;
 	union {
 		TAILQ_ENTRY(iommu_map_entry) dmamap_link; /* DMA map entries */
@@ -95,6 +97,9 @@ struct iommu_domain_map_ops {
 	    vm_page_t *ma, uint64_t pflags, int flags);
 	int (*unmap)(struct iommu_domain *domain, struct iommu_map_entry *entry,
 	    int flags);
+	/* Optional: map size bytes of ma at base, inside an allocated entry. */
+	int (*map_range)(struct iommu_domain *domain, iommu_gaddr_t base,
+	    iommu_gaddr_t size, vm_page_t *ma, uint64_t pflags, int flags);
 };
 
 /*
