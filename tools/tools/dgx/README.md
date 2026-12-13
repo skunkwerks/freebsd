@@ -38,7 +38,6 @@ with no changes under `sys/` since.
 | `linux/mkroot.sh`, `linux/nvvk.sh` | the private Linux roots for NVIDIA's Vulkan driver, used for llama.cpp over Vulkan in the early days |
 | `kmsprobe/` | a minimal KMS test without libdrm: lists connectors and modes, draws colour bars |
 | `leak/` | what found the driver's memory leak (fixed): DTrace accounting of the driver's page allocations, and a large `cuMemAlloc` test |
-| `../../../Makefile.dgx` | the hand-driven workflow from before the ports existed (November 2026). Its `load` order still names `gb10smmu`, which the in-kernel SMMU driver has replaced. Not maintained. Use the ports and the guide instead |
 
 ## Rules that save a reboot
 
