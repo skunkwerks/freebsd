@@ -58,7 +58,12 @@
 #define VT9P_LOCK_INIT(_sc) mtx_init(VT9P_MTX(_sc), \
     "VIRTIO 9P CHAN lock", NULL, MTX_DEF)
 #define VT9P_LOCK_DESTROY(_sc) mtx_destroy(VT9P_MTX(_sc))
-#define MAX_SUPPORTED_SGS 20
+/*
+ * A request maps two buffers of P9FS_MTU bytes, the message and the room
+ * for its reply.  They come from a UMA zone, so their pages need not be
+ * physically contiguous and each page may need a segment of its own.
+ */
+#define MAX_SUPPORTED_SGS (2 * (howmany(P9FS_MTU, PAGE_SIZE) + 1))
 static MALLOC_DEFINE(M_P9FS_MNTTAG, "p9fs_mount_tag", "P9fs Mounttag");
 
 struct vt9p_softc {
@@ -169,8 +174,12 @@ req_retry:
 
 	error = virtqueue_enqueue(vq, req, sg, readable, writable);
 	if (error != 0) {
-		if (error == ENOSPC) {
+		if (error == ENOSPC || (error == EMSGSIZE &&
+		    sg->sg_nseg <= virtqueue_size(vq))) {
 			/*
+			 * The ring is full, or has too few free descriptors
+			 * for this request until others complete.
+			 *
 			 * Condvar for the submit queue. Unlock the chan
 			 * since wakeup needs one.
 			 */
