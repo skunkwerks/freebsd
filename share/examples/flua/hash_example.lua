@@ -18,3 +18,7 @@ print("Same thing in one call:  ", hash.sha256("Hello, World!"):hexdigest())
 -- digest() returns the raw bytes instead of a hex string.
 local raw = hash.sha256("abc"):digest()
 print("Digest length:", #raw, "bytes")
+
+-- The digest and block sizes are available as fields.
+print("Digest size:", h.digest_size, "bytes")
+print("Block size: ", h.block_size, "bytes")
