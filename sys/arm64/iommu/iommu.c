@@ -192,6 +192,7 @@ iommu_ctx_alloc(device_t requester, struct iommu_domain *iodom, bool disabled)
 		return (NULL);
 
 	ioctx->domain = iodom;
+	ioctx->refs = 1;
 
 	return (ioctx);
 }
@@ -340,6 +341,12 @@ iommu_get_ctx(struct iommu_unit *iommu, device_t requester,
 	IOMMU_LOCK(iommu);
 	ioctx = IOMMU_CTX_LOOKUP(iommu->dev, requester);
 	if (ioctx) {
+		/*
+		 * Each lookup takes a reference, as on x86:
+		 * iommu_instantiate_ctx() drops the extra ones for a
+		 * disabled (bypass) context with iommu_free_ctx_locked().
+		 */
+		ioctx->refs++;
 		IOMMU_UNLOCK(iommu);
 		return (ioctx);
 	}
@@ -376,6 +383,19 @@ iommu_free_ctx_locked(struct iommu_unit *iommu, struct iommu_ctx *ioctx)
 	int error;
 
 	IOMMU_ASSERT_LOCKED(iommu);
+	KASSERT(ioctx->refs >= 1, ("iommu ctx %p refs %u", ioctx, ioctx->refs));
+
+	/*
+	 * Only the last reference tears the context down.  Without this
+	 * a second bus_get_dma_tag() for a device in bounce mode freed its
+	 * context, cleared its bypass STE and left the caller with a
+	 * dangling pointer.
+	 */
+	if (ioctx->refs > 1) {
+		ioctx->refs--;
+		IOMMU_UNLOCK(iommu);
+		return;
+	}
 
 	tag = ioctx->tag;
 
