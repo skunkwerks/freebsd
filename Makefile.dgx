@@ -1,0 +1,205 @@
+# Makefile.dgx - NVIDIA GB10 (DGX Spark / ASUS Ascent GX10) GPU bring-up on
+# FreeBSD arm64, from the feature/dgx-spark branch.
+#
+#	cd /usr/src && make -f Makefile.dgx		# fetch and build everything
+#	cd /usr/src && make -f Makefile.dgx help
+#
+# The default target builds the kernel, the driver (the port
+# x11/nvidia-kmod-gb10, with its work directory under tools/tools/dgx/work),
+# kmsprobe and the Linux userland. It needs no root and installs nothing.
+# Run as a normal user; root steps use doas. Guide: tools/tools/dgx/README.md.
+# Nothing here loads a module at boot, touches the running boot environment's
+# /boot, or reboots.
+
+DGX=		${.CURDIR}/tools/tools/dgx
+WORK?=		${DGX}/work
+PORTSDIR?=	/usr/ports
+KMODPORT?=	${PORTSDIR}/x11/nvidia-kmod-gb10
+TOOLS=		git gmake doas fetch
+# Sub-builds live under this tree but are not part of it: give them a clean
+# environment and the installed share/mk, or make finds ../share/mk, takes
+# them for part of the src build and moves their object directories to /usr/obj.
+CLEAN=		env -i HOME=${HOME} USER=${USER} TERM=${TERM} MAKESYSPATH=/usr/share/mk \
+		PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin
+PORTMAKE=	${CLEAN} make -C ${KMODPORT} WRKDIRPREFIX=${WORK} SRC_BASE=${.CURDIR} BATCH=yes
+STAGE=		${WORK}${KMODPORT}/work/stage
+U=		${WORK}/userland
+OBJ=		${WORK}/obj
+JOBS?=		20
+MNT=		/mnt
+NOTES?=		${HOME}/ai/spark
+KENV=		env PATH=/sbin:/bin:/usr/sbin:/usr/bin MAKEOBJDIRPREFIX=/usr/obj
+
+# Boot environments: BE= is the new test BE (required by be/arm);
+# BASEBE is what it is cloned from, by default the pool's bootfs.
+BASEBE!=	zpool get -H -o value bootfs zroot 2>/dev/null | sed 's,.*/,,'
+
+# Kernel modules, in load order. gb10smmu must be first and never unloaded.
+LOAD=		gb10smmu nvidia_gsp_ga10x_fw nvidia nvidia-modeset dmabuf drm \
+		nvidia-drm nvidia_linux
+KOS=		${LOAD:S,$,.ko,} nvidia_modeset_linux.ko
+
+# Linux userland (runs through the Linuxulator)
+NVIDIA_SMI_SH=	scripts/fetch-nvidia-smi.sh
+LLAMA=		b12531
+LLAMA_URL=	https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA}/llama-${LLAMA}-bin-ubuntu-vulkan-arm64.tar.gz
+LLAMA_SHA=	5bdc8084e05703426bcd3c51e8fe4b36ee84a2cd9da009168182db72b2b94445
+LLAMA_DIR=	${U}/llm/llama-vulkan-arm64
+MODEL?=		${HOME}/models/gguf/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+MODEL_URL=	https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+MODEL_SHA=	6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff
+NVVK=		env W=${U} LLAMA=${LLAMA} sh ${DGX}/linux/nvvk.sh
+HOST?=		127.0.0.1
+PORT?=		8080
+CTX?=		8192
+
+all: deps kernel driver helpers userland
+	@echo "built. Next: make -f Makefile.dgx be BE=name [KERNEL=yes]"
+
+help:
+	@echo "make -f Makefile.dgx <target>      (BASEBE=${BASEBE}, port ${KMODPORT})"
+	@echo ""
+	@echo "Build (no root, nothing installed):"
+	@echo "  all        (default) deps, kernel, driver, helpers, userland"
+	@echo "  deps       check the tools (${TOOLS}) and the port"
+	@echo "  kernel     buildkernel GENERIC from this tree"
+	@echo "  driver     fetch, build and stage the port x11/nvidia-kmod-gb10"
+	@echo "  helpers    build kmsprobe"
+	@echo "  userland   fetch nvidia-smi, the Linux Vulkan roots, llama.cpp, a test model"
+	@echo "Stage (root, into a new boot environment mounted at ${MNT}):"
+	@echo "  be BE=name [KERNEL=yes]   clone ${BASEBE}, install modules (and kernel)"
+	@echo "  arm BE=name               one-shot activate; then reboot by hand"
+	@echo "Run (root, after the boot; every module load is followed by a snapshot):"
+	@echo "  load       load the modules in order and do the first device open"
+	@echo "  check      nvrm-info, KMS dumb buffer, nvidia-smi, vulkaninfo"
+	@echo "  bench      llama-bench on the GPU      (MODEL=)"
+	@echo "  serve      llama-server                (MODEL= HOST= PORT= CTX=)"
+	@echo "  bars       10 s of colour bars on the first connected output"
+	@echo "  status     boot environment, modules, SMMU events"
+
+# ---- build -----------------------------------------------------------------
+
+deps:
+	@for t in ${TOOLS}; do command -v $$t >/dev/null || { \
+	    echo "missing tool: $$t (pkg install git gmake doas)"; exit 1; }; done
+	@test -f ${KMODPORT}/Makefile || { \
+	    echo "no port at ${KMODPORT}: it is in the ports tree branch with x11/nvidia-kmod-gb10"; exit 1; }
+	@test "$$(git -C ${.CURDIR} branch --show-current)" = feature/dgx-spark || \
+	    echo "WARNING: ${.CURDIR} is not on feature/dgx-spark"
+
+kernel:
+	cd ${.CURDIR} && ${KENV} make -j${JOBS} buildkernel KERNCONF=GENERIC
+
+# The port fetches NVIDIA's package, open-gpu-kernel-modules, drm-kmod and
+# the driver repository, applies the GB10 patches and builds every module.
+driver: deps
+	@mkdir -p ${WORK}
+	${PORTMAKE} stage
+	@for k in ${KOS}; do test -s ${STAGE}/boot/modules/$$k || { echo "missing $$k"; exit 1; }; done
+	@readelf -p .comment ${STAGE}/boot/modules/nvidia.ko | grep -q 'Linker: LLD' || \
+	    { echo "nvidia.ko was not linked with base ld.lld; it will not load"; exit 1; }
+
+helpers: driver
+	@mkdir -p ${OBJ}
+	cc -O2 -Wall -I${DGX}/kmsprobe/shim -I$$(${PORTMAKE} -V WRKSRC)/work/drm-kmod/include/uapi \
+	    -o ${OBJ}/kmsprobe ${DGX}/kmsprobe/kmsprobe.c
+
+userland: driver
+	cd $$(${PORTMAKE} -V WRKSRC) && ${CLEAN} sh ${NVIDIA_SMI_SH} ${U}/nvidia-smi
+	mkdir -p ${U}/linuxroot ${LLAMA_DIR} ${MODEL:H}
+	cp ${DGX}/linux/mkroot.sh ${U}/linuxroot/mkroot.sh
+	sh ${U}/linuxroot/mkroot.sh
+	test -s ${LLAMA_DIR}/llama-${LLAMA}.tar.gz || \
+	    fetch -o ${LLAMA_DIR}/llama-${LLAMA}.tar.gz ${LLAMA_URL}
+	test "$$(sha256 -q ${LLAMA_DIR}/llama-${LLAMA}.tar.gz)" = ${LLAMA_SHA}
+	test -x ${LLAMA_DIR}/llama-${LLAMA}/llama-server || \
+	    tar -C ${LLAMA_DIR} -xf ${LLAMA_DIR}/llama-${LLAMA}.tar.gz
+	test -s ${MODEL} || fetch -o ${MODEL} ${MODEL_URL}
+	@case ${MODEL} in *Llama-3.2-3B-Instruct-Q4_K_M.gguf) \
+	    test "$$(sha256 -q ${MODEL})" = ${MODEL_SHA} || { echo "bad model checksum"; exit 1; };; esac
+
+# ---- stage into a new boot environment -------------------------------------
+
+be-check:
+	@test -n "${BE}" || { echo "usage: make -f Makefile.dgx be|arm BE=name"; exit 1; }
+	@test "${BE}" != "${BASEBE}" || { echo "BE must not be the bootfs BE"; exit 1; }
+
+be: be-check
+	@for k in ${KOS}; do test -s ${STAGE}/boot/modules/$$k || \
+	    { echo "missing $$k: make -f Makefile.dgx driver"; exit 1; }; done
+	@! mount | grep -q ' on ${MNT} ' || { echo "${MNT} is in use"; exit 1; }
+	doas bectl create -e ${BASEBE} ${BE}
+	doas bectl mount ${BE} ${MNT}
+.if defined(KERNEL)
+	cd ${.CURDIR} && doas ${KENV} make installkernel DESTDIR=${MNT} KERNCONF=GENERIC \
+	    INSTKERNNAME=kernel.patched ALLOW_PKGBASE_INSTALLKERNEL=yes
+.endif
+	doas install -o root -g wheel -m 555 ${KOS:S,^,${STAGE}/boot/modules/,} ${MNT}/boot/modules/
+	doas kldxref ${MNT}/boot/modules
+	test -x ${MNT}/usr/sbin/nvrm-info || { \
+	    doas install -m 444 ${STAGE}/usr/local/lib/libnvrm.so.1 ${MNT}/usr/lib/ && \
+	    doas install -m 555 ${STAGE}/usr/local/sbin/nvrm-info ${MNT}/usr/sbin/; }
+	doas sysrc -f ${MNT}/etc/rc.conf netdump_enable=NO dumpdev=/dev/gpt/swap0
+	@for l in 'kernel="kernel.patched"' 'kern.panic_reboot_wait_time="5"' \
+	    'debug.debugger_on_panic="0"' 'hw.nvidia.registry.EnableGpuFirmware="1"' \
+	    'gb10smmu.mode="2"' 'hw.nvidiadrm.modeset="1"'; do \
+	    grep -qxF "$$l" ${MNT}/boot/loader.conf || echo "$$l" | doas tee -a ${MNT}/boot/loader.conf; done
+	@mkdir -p ${NOTES}; { echo "# ${BE} from ${BASEBE}, $$(date -u +%FT%TZ)"; \
+	    sha256 ${MNT}/boot/kernel.patched/kernel ${KOS:S,^,${MNT}/boot/modules/,}; } \
+	    | tee ${NOTES}/be-${BE}.sha256
+	doas bectl umount ${BE}
+	@echo "staged ${BE}. Next: make -f Makefile.dgx arm BE=${BE}"
+
+arm: be-check
+	doas bectl activate -t ${BE}
+	@bectl list | grep -E '^BE|^${BE} |^${BASEBE} '
+	@echo "bootfs: $$(zpool get -H -o value bootfs zroot)   (must still be ${BASEBE})"
+	@echo "Now: doas shutdown -r now. A crash or any later reboot returns to ${BASEBE}."
+
+# ---- run -------------------------------------------------------------------
+
+SNAP=	mkdir -p ${NOTES}/tmp; ts=$$(date +%Y%m%d-%H%M%S); \
+	doas sysctl -a > ${NOTES}/sysctls.txt 2>&1; doas dmesg -a > ${NOTES}/dmesg.txt 2>&1; \
+	cp ${NOTES}/sysctls.txt ${NOTES}/tmp/$$ts-$$m-sysctls.txt; \
+	cp ${NOTES}/dmesg.txt ${NOTES}/tmp/$$ts-$$m-dmesg.txt; sync
+
+load:
+	@test "$$(kenv -q gb10smmu.mode)" = 2 || doas kenv gb10smmu.mode=2
+	@test "$$(kenv -q hw.nvidiadrm.modeset)" = 1 || doas kenv hw.nvidiadrm.modeset=1
+	@for m in ${LOAD}; do \
+	    if kldstat -q -n $$m.ko; then echo "$$m: already loaded"; continue; fi; \
+	    echo "== kldload $$m"; sync; \
+	    doas kldload /boot/modules/$$m.ko || exit 1; ${SNAP}; \
+	    if [ $$m = nvidia ]; then \
+	        echo "== first open (GSP boot)"; sync; \
+	        nvrm-info --json > ${NOTES}/tmp/nvrm-info-last.json || exit 1; \
+	        m=nvidia-opened; ${SNAP}; fi; \
+	done
+	@${MAKE} -f ${.CURDIR}/Makefile.dgx status
+
+check:
+	nvrm-info --json | head -c 300; echo
+	doas ${OBJ}/kmsprobe -b | tail -3
+	${U}/nvidia-smi/nvidia-smi
+	${NVVK} vulkaninfo --summary | grep -E 'deviceName|apiVersion|driverInfo'
+	@n=$$(doas dmesg -a | grep -c 'Assertion failed' || true); echo "NVRM asserts in dmesg: $$n"; test $$n = 0
+
+bench:
+	${NVVK} llama-bench -m ${MODEL} -ngl 99 -p 512 -n 128 -fa 0,1
+
+serve:
+	${NVVK} llama-server -m ${MODEL} -ngl 99 --host ${HOST} --port ${PORT} -c ${CTX}
+
+bars:
+	doas ${OBJ}/kmsprobe -s -t 10 | grep -vE '^ *mode [0-9]'
+
+status:
+	@echo "root:   $$(mount | awk '$$3 == "/" {print $$1}')"
+	@echo "bootfs: $$(zpool get -H -o value bootfs zroot)"
+	@echo "kernel: $$(uname -v)"
+	@kldstat | grep -E 'gb10smmu|nvidia|drm|dmabuf' || echo "no GPU modules loaded"
+	@! kldstat -q -n gb10smmu.ko || { doas sysctl debug.gb10smmu.dump=1 >/dev/null; \
+	    doas dmesg -a | grep 'gb10smmu: events' | tail -1; }
+
+.PHONY: help all deps kernel driver helpers userland be-check be arm \
+	load check bench serve bars status
