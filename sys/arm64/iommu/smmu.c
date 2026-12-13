@@ -245,15 +245,15 @@ smmu_q_empty(struct smmu_queue *q)
 }
 
 static int
-smmu_q_consumed(struct smmu_queue *q, uint32_t prod)
+smmu_q_consumed(struct smmu_queue *q, uint32_t cons, uint32_t prod)
 {
 
-	if ((Q_WRP(q, q->lc.cons) == Q_WRP(q, prod)) &&
-	    (Q_IDX(q, q->lc.cons) >= Q_IDX(q, prod)))
+	if ((Q_WRP(q, cons) == Q_WRP(q, prod)) &&
+	    (Q_IDX(q, cons) >= Q_IDX(q, prod)))
 		return (1);
 
-	if ((Q_WRP(q, q->lc.cons) != Q_WRP(q, prod)) &&
-	    (Q_IDX(q, q->lc.cons) < Q_IDX(q, prod)))
+	if ((Q_WRP(q, cons) != Q_WRP(q, prod)) &&
+	    (Q_IDX(q, cons) < Q_IDX(q, prod)))
 		return (1);
 
 	return (0);
@@ -524,16 +524,27 @@ make_cmd(struct smmu_softc *sc, uint64_t *cmd,
 	};
 }
 
-static void
+/*
+ * Write one command into the command queue.  Returns the producer index
+ * of the slot the command went into.
+ *
+ * The slot is only known once the lock is held.  A CMD_SYNC that signals
+ * completion with an MSI write to its own slot gets that address filled in
+ * here, so concurrent callers cannot point their sync at a slot another
+ * CPU has taken in the meantime.
+ */
+static uint32_t
 smmu_cmdq_enqueue_cmd(struct smmu_softc *sc, struct smmu_cmdq_entry *entry)
 {
 	uint64_t cmd[CMDQ_ENTRY_DWORDS];
 	struct smmu_queue *cmdq;
 	void *entry_addr;
+	uint32_t slot;
 
 	cmdq = &sc->cmdq;
 
-	make_cmd(sc, cmd, entry);
+	if (entry->opcode != CMD_SYNC || entry->sync.msiaddr == 0)
+		make_cmd(sc, cmd, entry);
 
 	SMMU_LOCK(sc);
 
@@ -542,9 +553,17 @@ smmu_cmdq_enqueue_cmd(struct smmu_softc *sc, struct smmu_cmdq_entry *entry)
 		cmdq->lc.cons = bus_read_4(sc->res[0], cmdq->cons_off);
 	} while (smmu_q_has_space(cmdq) == 0);
 
-	/* Write the command to the current prod entry. */
+	slot = cmdq->lc.prod;
 	entry_addr = (void *)((uint64_t)cmdq->vaddr +
-	    Q_IDX(cmdq, cmdq->lc.prod) * CMDQ_ENTRY_DWORDS * 8);
+	    Q_IDX(cmdq, slot) * CMDQ_ENTRY_DWORDS * 8);
+
+	if (entry->opcode == CMD_SYNC && entry->sync.msiaddr != 0) {
+		entry->sync.msiaddr = cmdq->paddr +
+		    Q_IDX(cmdq, slot) * CMDQ_ENTRY_DWORDS * 8;
+		make_cmd(sc, cmd, entry);
+	}
+
+	/* Write the command to the current prod entry. */
 	memcpy(entry_addr, cmd, CMDQ_ENTRY_DWORDS * 8);
 
 	/*
@@ -563,6 +582,8 @@ smmu_cmdq_enqueue_cmd(struct smmu_softc *sc, struct smmu_cmdq_entry *entry)
 	bus_write_4(sc->res[0], cmdq->prod_off, cmdq->lc.prod);
 
 	SMMU_UNLOCK(sc);
+
+	return (slot);
 }
 
 static void __unused
@@ -577,42 +598,50 @@ smmu_poll_until_consumed(struct smmu_softc *sc, struct smmu_queue *q)
 	}
 }
 
+/*
+ * Wait until the CMD_SYNC in slot "slot" has been consumed.  The local copy
+ * of the queue indices is shared and only valid under the lock, so read the
+ * consumer index into a local variable.
+ */
 static void
-smmu_sync_wait_poll(struct smmu_softc *sc, struct smmu_queue *q)
+smmu_sync_wait_poll(struct smmu_softc *sc, struct smmu_queue *q,
+    uint32_t slot)
 {
 	sbintime_t start;
-	int prod;
+	uint32_t cons, next;
 
-	prod = q->lc.prod;
+	/* The index just past our sync, with the wrap bit. */
+	next = (Q_WRP(q, slot) | Q_IDX(q, slot)) + 1;
+	next = Q_WRP(q, next) | Q_IDX(q, next);
 
 	start = getsbinuptime();
 	do {
-		if (smmu_q_consumed(q, prod))
+		cons = bus_read_4(sc->res[0], q->cons_off);
+		if (smmu_q_consumed(q, cons, next))
 			return;
 		if ((sc->features & SMMU_FEATURE_SEV) != 0)
 			wfe();
 		else
 			DELAY(100);
-
-		q->lc.cons = bus_read_4(sc->res[0], q->cons_off);
 	} while ((getsbinuptime() - start) < SBT_1S);
 
-	if (!smmu_q_consumed(q, prod))
-		device_printf(sc->dev, "Failed to sync\n");
+	cons = bus_read_4(sc->res[0], q->cons_off);
+	if (!smmu_q_consumed(q, cons, next))
+		device_printf(sc->dev, "Failed to sync (slot %#x cons %#x)\n",
+		    slot, cons);
 }
 
+/* Wait for the SMMU to zero the first word of our CMD_SYNC slot. */
 static void
-smmu_sync_wait_msi(struct smmu_softc *sc, struct smmu_queue *q)
+smmu_sync_wait_msi(struct smmu_softc *sc, struct smmu_queue *q,
+    uint32_t slot)
 {
 	sbintime_t start;
 	uint32_t *base;
-	int prod;
-
-	prod = q->lc.prod;
 
 	/* Wait for the sync completion. */
 	base = (void *)((uint64_t)q->vaddr +
-	    Q_IDX(q, prod) * CMDQ_ENTRY_DWORDS * 8);
+	    Q_IDX(q, slot) * CMDQ_ENTRY_DWORDS * 8);
 
 	start = getsbinuptime();
 	do {
@@ -624,7 +653,8 @@ smmu_sync_wait_msi(struct smmu_softc *sc, struct smmu_queue *q)
 	} while ((getsbinuptime() - start) < SBT_1S);
 
 	if (atomic_load_32(base) != 0)
-		device_printf(sc->dev, "Failed to sync\n");
+		device_printf(sc->dev, "Failed to sync (slot %#x cons %#x)\n",
+		    slot, bus_read_4(sc->res[0], q->cons_off));
 }
 
 static int
@@ -632,27 +662,28 @@ smmu_sync(struct smmu_softc *sc)
 {
 	struct smmu_cmdq_entry cmd;
 	struct smmu_queue *q;
-	int prod;
+	uint32_t slot;
 	bool msipoll;
 
 	q = &sc->cmdq;
-	prod = q->lc.prod;
 
 	msipoll = ((sc->options & SMMU_OPT_MSIPOLL) != 0);
 
-	/* Enqueue sync command. */
+	/*
+	 * Enqueue sync command.  With MSI polling the address is a
+	 * placeholder here: smmu_cmdq_enqueue_cmd() points it at the slot
+	 * the command really lands in, under the queue lock.
+	 */
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.opcode = CMD_SYNC;
-	if (msipoll) {
-		cmd.sync.msiaddr = q->paddr +
-		    Q_IDX(q, prod) * CMDQ_ENTRY_DWORDS * 8;
-	}
-	smmu_cmdq_enqueue_cmd(sc, &cmd);
+	if (msipoll)
+		cmd.sync.msiaddr = q->paddr;
+	slot = smmu_cmdq_enqueue_cmd(sc, &cmd);
 
 	if (msipoll)
-		smmu_sync_wait_msi(sc, q);
+		smmu_sync_wait_msi(sc, q, slot);
 	else
-		smmu_sync_wait_poll(sc, q);
+		smmu_sync_wait_poll(sc, q, slot);
 
 	return (0);
 }
