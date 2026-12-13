@@ -54,7 +54,10 @@ io_mapping_init_wc(struct io_mapping *mapping, resource_size_t base,
 
 	mapping->base = base;
 	mapping->size = size;
-#ifdef VM_MEMATTR_WRITE_COMBINING
+#if defined(__aarch64__)
+	mapping->mem = ioremap_wc(base, size);
+	mapping->attr = VM_MEMATTR_UNCACHEABLE;
+#elif defined(VM_MEMATTR_WRITE_COMBINING)
 	mapping->mem = ioremap_wc(base, size);
 	mapping->attr = VM_MEMATTR_WRITE_COMBINING;
 #else
