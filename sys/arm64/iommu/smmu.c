@@ -2184,7 +2184,7 @@ smmu_read_ivar(device_t dev, device_t child, int which, uintptr_t *result)
 
 static int
 smmu_unmap(device_t dev, struct iommu_domain *iodom,
-    vm_offset_t va, bus_size_t size)
+    vm_offset_t va, bus_size_t size, int flags)
 {
 	struct smmu_domain *domain;
 	struct smmu_softc *sc;
@@ -2208,9 +2208,17 @@ smmu_unmap(device_t dev, struct iommu_domain *iodom,
 	}
 
 	smmu_tlbi_range(sc, va, i / PAGE_SIZE, domain->asid);
-	smmu_sync(sc);
+	if ((flags & IOMMU_UNMAP_NOSYNC) == 0)
+		smmu_sync(sc);
 
 	return (err);
+}
+
+static void
+smmu_unmap_sync(device_t dev, struct iommu_domain *iodom)
+{
+
+	smmu_sync(device_get_softc(dev));
 }
 
 static int
@@ -2570,6 +2578,7 @@ static device_method_t smmu_methods[] = {
 	DEVMETHOD(iommu_find,		smmu_find),
 	DEVMETHOD(iommu_map,		smmu_map),
 	DEVMETHOD(iommu_unmap,		smmu_unmap),
+	DEVMETHOD(iommu_unmap_sync,	smmu_unmap_sync),
 	DEVMETHOD(iommu_domain_alloc,	smmu_domain_alloc),
 	DEVMETHOD(iommu_domain_free,	smmu_domain_free),
 	DEVMETHOD(iommu_ctx_alloc,	smmu_ctx_alloc),
