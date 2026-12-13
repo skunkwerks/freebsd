@@ -191,6 +191,7 @@ struct smmu_softc {
 	u_int				cmdq_atc;	/* CERROR_ATC_INV_SYNC */
 	uint32_t			cmdq_ill_last;	/* CONS of last ILL */
 	u_int				map_tlbi;	/* TLBI + sync on map */
+	u_int				cd_walk_wb;	/* CD TT0 walk WB/IS */
 	u_int				unmap_inv;	/* 0 page, 1 range, 2 asid */
 	u_int				unmap_asid_pages; /* asid above this */
 	uint64_t			tlbi_cmds;	/* TLBI commands sent */
