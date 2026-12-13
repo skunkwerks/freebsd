@@ -431,6 +431,8 @@
         ..
         libexecinfo
         ..
+        libfetch
+        ..
         libkvm
         ..
         liblutok
