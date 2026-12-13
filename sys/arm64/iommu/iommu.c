@@ -79,16 +79,29 @@ struct iommu_entry {
 };
 static LIST_HEAD(, iommu_entry) iommu_list = LIST_HEAD_INITIALIZER(iommu_list);
 
+/* The mapped part of an entry: a chain entry is mapped up to map_end. */
+static iommu_gaddr_t
+iommu_entry_mapped_size(struct iommu_map_entry *entry)
+{
+
+	if ((entry->flags & IOMMU_MAP_ENTRY_CHAIN) != 0)
+		return (entry->map_end - entry->start);
+	return (entry->end - entry->start);
+}
+
 static int
 iommu_domain_unmap_buf(struct iommu_domain *iodom,
     struct iommu_map_entry *entry, int flags)
 {
 	struct iommu_unit *iommu;
+	iommu_gaddr_t size;
 	int error;
 
 	iommu = iodom->iommu;
-	error = IOMMU_UNMAP(iommu->dev, iodom, entry->start, entry->end -
-	    entry->start, 0);
+	size = iommu_entry_mapped_size(entry);
+	if (size == 0)
+		return (0);
+	error = IOMMU_UNMAP(iommu->dev, iodom, entry->start, size, 0);
 	return (error);
 }
 
@@ -116,9 +129,25 @@ iommu_domain_map_buf(struct iommu_domain *iodom, struct iommu_map_entry *entry,
 	return (error);
 }
 
+static int
+iommu_domain_map_range(struct iommu_domain *iodom, iommu_gaddr_t base,
+    iommu_gaddr_t size, vm_page_t *ma, uint64_t eflags, int flags)
+{
+	vm_prot_t prot;
+
+	prot = 0;
+	if (eflags & IOMMU_MAP_ENTRY_READ)
+		prot |= VM_PROT_READ;
+	if (eflags & IOMMU_MAP_ENTRY_WRITE)
+		prot |= VM_PROT_WRITE;
+
+	return (IOMMU_MAP(iodom->iommu->dev, iodom, base, ma, size, prot));
+}
+
 static const struct iommu_domain_map_ops domain_map_ops = {
 	.map = iommu_domain_map_buf,
 	.unmap = iommu_domain_unmap_buf,
+	.map_range = iommu_domain_map_range,
 };
 
 static struct iommu_domain *
@@ -439,8 +468,10 @@ iommu_domain_unload(struct iommu_domain *iodom,
 	TAILQ_FOREACH(entry, entries, dmamap_link) {
 		KASSERT((entry->flags & IOMMU_MAP_ENTRY_MAP) != 0,
 		    ("not mapped entry %p %p", iodom, entry));
+		if (iommu_entry_mapped_size(entry) == 0)
+			continue;
 		error = IOMMU_UNMAP(iommu->dev, iodom, entry->start,
-		    entry->end - entry->start, IOMMU_UNMAP_NOSYNC);
+		    iommu_entry_mapped_size(entry), IOMMU_UNMAP_NOSYNC);
 		KASSERT(error == 0, ("unmap %p error %d", iodom, error));
 	}
 	if (!TAILQ_EMPTY(entries))
