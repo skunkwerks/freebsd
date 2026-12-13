@@ -656,6 +656,88 @@ iommu_bus_dmamap_load_coalesced(struct bus_dma_tag_iommu *tag,
 	return (0);
 }
 
+/*
+ * Map the mbufs of one load into one IOVA range.  The first mbuf reserves a
+ * range big enough for the whole tag and each mbuf is mapped right after the
+ * one before it.  mlx5en receives a 9000-byte frame into three page clusters,
+ * which otherwise costs three IOVA allocations, tree inserts, frees and
+ * unmaps per packet.  Returns EAGAIN to fall back to the per-mbuf path.
+ */
+static int iommu_dmamap_chain = 1;
+SYSCTL_INT(_hw_iommu, OID_AUTO, dmamap_chain, CTLFLAG_RWTUN,
+    &iommu_dmamap_chain, 0,
+    "Map the mbufs of a busdma load into one IOVA range");
+
+#define	IOMMU_DMAMAP_CHAIN_MAXPAGES	64
+
+static int
+iommu_bus_dmamap_load_chain(struct bus_dma_tag_iommu *tag,
+    struct bus_dmamap_iommu *map, vm_page_t *ma, int offset, bus_size_t buflen,
+    int flags, bus_dma_segment_t *segs, int *segp,
+    struct iommu_map_entries_tailq *entries)
+{
+	struct bus_dma_tag_common c;
+	struct iommu_domain *domain;
+	struct iommu_map_entry *entry;
+	iommu_gaddr_t a, end, size;
+	bus_size_t len;
+	int error, e_flags, npages, seg;
+
+	domain = tag->ctx->domain;
+	if (!iommu_dmamap_chain || (flags & BUS_DMA_LOAD_MBUF) == 0 ||
+	    domain->ops->map_range == NULL || tag->common.boundary != 0 ||
+	    tag->common.alignment > IOMMU_PAGE_SIZE)
+		return (EAGAIN);
+	e_flags = IOMMU_MAP_ENTRY_READ |
+	    ((flags & BUS_DMA_NOWRITE) == 0 ? IOMMU_MAP_ENTRY_WRITE : 0);
+	seg = *segp;
+	if (seg == -1)
+		map->chain = NULL;
+	entry = map->chain;
+	if (entry == NULL) {
+		if (seg != -1)
+			return (EAGAIN);
+		npages = howmany(tag->common.maxsize, IOMMU_PAGE_SIZE) +
+		    2 * tag->common.nsegments;
+		if (npages > IOMMU_DMAMAP_CHAIN_MAXPAGES)
+			return (EAGAIN);
+		c = tag->common;
+		c.maxsegsz = BUS_SPACE_MAXSIZE;
+		error = iommu_gas_alloc(domain, &c, ptoa(npages), 0, e_flags,
+		    map->cansleep ? IOMMU_MF_CANWAIT : 0, &entry);
+		if (error != 0)
+			return (EAGAIN);
+		entry->flags |= IOMMU_MAP_ENTRY_CHAIN;
+		entry->map_end = entry->start;
+		TAILQ_INSERT_TAIL(entries, entry, dmamap_link);
+		map->chain = entry;
+	} else if ((entry->flags & (IOMMU_MAP_ENTRY_READ |
+	    IOMMU_MAP_ENTRY_WRITE)) != e_flags)
+		return (EAGAIN);
+
+	size = roundup2(offset + buflen, IOMMU_PAGE_SIZE);
+	if (entry->map_end + size > entry->end ||
+	    seg + howmany(buflen, tag->common.maxsegsz) >= tag->common.nsegments)
+		return (EAGAIN);
+	error = domain->ops->map_range(domain, entry->map_end, size, ma,
+	    e_flags, map->cansleep ? IOMMU_PGF_WAITOK : 0);
+	if (error != 0)
+		return (error);
+
+	a = entry->map_end + offset;
+	end = a + buflen;
+	entry->map_end += size;
+	while (a < end) {
+		seg++;
+		len = MIN(end - a, tag->common.maxsegsz);
+		segs[seg].ds_addr = a;
+		segs[seg].ds_len = len;
+		a += len;
+	}
+	*segp = seg;
+	return (0);
+}
+
 static int
 iommu_bus_dmamap_load_something1(struct bus_dma_tag_iommu *tag,
     struct bus_dmamap_iommu *map, vm_page_t *ma, int offset, bus_size_t buflen,
@@ -671,6 +753,10 @@ iommu_bus_dmamap_load_something1(struct bus_dma_tag_iommu *tag,
 	KASSERT(offset < IOMMU_PAGE_SIZE, ("offset %d", offset));
 	if (segs == NULL)
 		segs = tag->segments;
+	error = iommu_bus_dmamap_load_chain(tag, map, ma, offset, buflen,
+	    flags, segs, segp, entries);
+	if (error != EAGAIN)
+		return (error);
 	if (iommu_dmamap_coalesce && buflen > tag->common.maxsegsz) {
 		error = iommu_bus_dmamap_load_coalesced(tag, map, ma, offset,
 		    buflen, flags, segs, segp, entries);
@@ -946,6 +1032,7 @@ iommu_bus_dmamap_complete(bus_dma_tag_t dmat, bus_dmamap_t map1,
 		map->locked = true;
 	}
 
+	map->chain = NULL;
 	if (segs == NULL)
 		segs = tag->segments;
 	return (segs);
