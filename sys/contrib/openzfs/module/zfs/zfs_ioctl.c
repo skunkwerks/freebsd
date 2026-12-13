@@ -1297,7 +1297,7 @@ zfs_secpolicy_diff(zfs_cmd_t *zc, nvlist_t *innvl, cred_t *cr)
 	(void) innvl;
 	int error;
 
-	if (secpolicy_sys_config(cr, B_FALSE) == 0)
+	if (INGLOBALZONE(curproc) && secpolicy_sys_config(cr, B_FALSE) == 0)
 		return (0);
 
 	error = zfs_secpolicy_write_perms(zc->zc_name, ZFS_DELEG_PERM_DIFF, cr);
@@ -1710,6 +1710,21 @@ zfs_ioc_pool_create(zfs_cmd_t *zc)
 		return (error);
 	}
 
+#ifdef __FreeBSD__
+	/*
+	 * Keep a pool made in a jail out of the host cache file, so the host
+	 * does not import it at boot and outside the jail.
+	 */
+	if (!INGLOBALZONE(curproc)) {
+		const char *cachefile = zpool_prop_to_name(ZPOOL_PROP_CACHEFILE);
+
+		if (props == NULL)
+			props = fnvlist_alloc();
+		(void) nvlist_remove_all(props, cachefile);
+		fnvlist_add_string(props, cachefile, "none");
+	}
+#endif
+
 	if (props) {
 		nvlist_t *nvl = NULL;
 		nvlist_t *hidden_args = NULL;
@@ -1749,6 +1764,18 @@ zfs_ioc_pool_create(zfs_cmd_t *zc)
 			spa_name = tname;
 	}
 
+#ifdef __FreeBSD__
+	/* The jail will own the root dataset, so it must be jailed. */
+	if (!INGLOBALZONE(curproc)) {
+		const char *zoned = zfs_prop_to_name(ZFS_PROP_ZONED);
+
+		if (rootprops == NULL)
+			rootprops = fnvlist_alloc();
+		(void) nvlist_remove_all(rootprops, zoned);
+		fnvlist_add_uint64(rootprops, zoned, 1);
+	}
+#endif
+
 	error = spa_create(zc->zc_name, config, props, zplprops, dcp,
 	    &errinfo);
 	if (errinfo != NULL) {
@@ -1768,6 +1795,13 @@ zfs_ioc_pool_create(zfs_cmd_t *zc)
 		(void) spa_destroy(spa_name);
 		unload_wkey = B_FALSE; /* spa_destroy() unloads wrapping keys */
 	}
+#ifdef __FreeBSD__
+	if (!error && !INGLOBALZONE(curproc) &&
+	    (error = zfs_jail_pool_claim(spa_name)) != 0) {
+		(void) spa_destroy(spa_name);
+		unload_wkey = B_FALSE;
+	}
+#endif
 
 pool_props_bad:
 	nvlist_free(rootprops);
@@ -1785,6 +1819,10 @@ zfs_ioc_pool_destroy(zfs_cmd_t *zc)
 	int error;
 	zfs_log_history(zc);
 	error = spa_destroy(zc->zc_name);
+#ifdef __FreeBSD__
+	if (error == 0 && !INGLOBALZONE(curproc))
+		zfs_jail_pool_release(zc->zc_name);
+#endif
 
 	return (error);
 }
@@ -1835,6 +1873,10 @@ zfs_ioc_pool_export(zfs_cmd_t *zc)
 
 	zfs_log_history(zc);
 	error = spa_export(zc->zc_name, NULL, force, hardforce);
+#ifdef __FreeBSD__
+	if (error == 0 && !INGLOBALZONE(curproc))
+		zfs_jail_pool_release(zc->zc_name);
+#endif
 
 	return (error);
 }
@@ -8591,6 +8633,95 @@ zfsdev_state_destroy(void *priv)
 	zs->zs_minor = -1;
 }
 
+#ifdef __FreeBSD__
+/*
+ * A jail with allow.zpool passes zfs_secpolicy_config(), which on its own
+ * would reach every pool on the system.  Limit such a jail to pools whose
+ * root dataset it has been given, either by creating the pool or through
+ * zfs.dataset, and to disks that it can see.
+ *
+ * Jail dataset claims are kept by name, and a claim outlives a pool that
+ * the host exports or destroys.  Also require the root dataset to be
+ * jailed, so that a later host pool which reuses the name stays out of
+ * reach.  Pools created in a jail always have a jailed root dataset.
+ */
+static int
+zfs_jail_owns_pool(const char *name)
+{
+	char pool[ZFS_MAX_DATASET_NAME_LEN];
+	uint64_t zoned;
+	int writable = 0;
+
+	(void) strlcpy(pool, name, sizeof (pool));
+	pool[strcspn(pool, "/@#")] = '\0';
+	if (!zone_dataset_visible(pool, &writable))
+		return (SET_ERROR(ENOENT));
+	if (!writable)
+		return (SET_ERROR(EPERM));
+	if (dsl_prop_get_integer(pool, zfs_prop_to_name(ZFS_PROP_ZONED),
+	    &zoned, NULL) != 0)
+		return (SET_ERROR(ENOENT));
+	if (!zoned)
+		return (SET_ERROR(EPERM));
+	return (0);
+}
+
+static int
+zfs_jail_vdevs(zfs_cmd_t *zc)
+{
+	nvlist_t *config;
+	int error;
+
+	if ((error = get_nvlist(zc->zc_nvlist_conf, zc->zc_nvlist_conf_size,
+	    zc->zc_iflags, &config)) != 0)
+		return (error);
+	error = zfs_jail_vdev_check(config);
+	nvlist_free(config);
+	return (error);
+}
+
+static int
+zfs_jail_ioc_check(zfs_ioc_t ioc, const zfs_ioc_vec_t *vec, zfs_cmd_t *zc,
+    nvlist_t *innvl)
+{
+	int error;
+
+	/* Calls without a pool name act on every pool. */
+	if (vec->zvec_namecheck == NO_NAME)
+		return (SET_ERROR(EPERM));
+
+	switch (ioc) {
+	case ZFS_IOC_POOL_CREATE:
+		return (zfs_jail_vdevs(zc));
+	case ZFS_IOC_POOL_IMPORT:	/* config and paths come from the caller */
+	case ZFS_IOC_VDEV_SPLIT:	/* makes a new pool the jail does not own */
+	case ZFS_IOC_VDEV_SETPATH:	/* path is not checked against devfs */
+	case ZFS_IOC_JAIL:
+	case ZFS_IOC_UNJAIL:
+		return (SET_ERROR(EPERM));
+	default:
+		break;
+	}
+
+	if ((error = zfs_jail_owns_pool(zc->zc_name)) != 0)
+		return (error);
+
+	switch (ioc) {
+	case ZFS_IOC_VDEV_ADD:
+	case ZFS_IOC_VDEV_ATTACH:
+		return (zfs_jail_vdevs(zc));
+	case ZFS_IOC_POOL_SET_PROPS:
+		/* the kernel writes the cache file relative to the host root */
+		if (innvl != NULL && nvlist_exists(innvl,
+		    zpool_prop_to_name(ZPOOL_PROP_CACHEFILE)))
+			return (SET_ERROR(EPERM));
+		return (0);
+	default:
+		return (0);
+	}
+}
+#endif
+
 long
 zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 {
@@ -8704,6 +8835,12 @@ zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 		error = vec->zvec_secpolicy(zc, innvl, CRED());
 		spl_fstrans_unmark(cookie);
 	}
+
+#ifdef __FreeBSD__
+	if (error == 0 && !INGLOBALZONE(curproc) &&
+	    vec->zvec_secpolicy == zfs_secpolicy_config)
+		error = zfs_jail_ioc_check(vecnum + ZFS_IOC_FIRST, vec, zc, innvl);
+#endif
 
 	if (error != 0)
 		goto out;

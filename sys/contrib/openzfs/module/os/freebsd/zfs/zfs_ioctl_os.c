@@ -33,6 +33,10 @@
 #include <sys/vdev_os.h>
 #include <sys/zfs_vfsops.h>
 #include <sys/zone.h>
+#include <sys/conf.h>
+#include <sys/fs/zfs.h>
+#include <sys/jail.h>
+#include <sys/namei.h>
 #include <vm/vm_pageout.h>
 
 #include <sys/zfs_ioctl_impl.h>
@@ -70,6 +74,106 @@ static const zfs_ioc_key_t zfs_keys_nextboot[] = {
 	{ ZPOOL_CONFIG_POOL_GUID,		DATA_TYPE_UINT64,	0},
 	{ ZPOOL_CONFIG_GUID,		DATA_TYPE_UINT64,	0}
 };
+
+/*
+ * A jail with allow.zpool may build pools only from disks it can reach
+ * through its own devfs.  The kernel opens vdevs by GEOM provider name and
+ * by host path, so check here that each leaf disk path resolves inside the
+ * jail to the device node of that provider.  File vdevs are refused, as
+ * their paths would later be resolved against the host root.
+ */
+static int
+zfs_jail_disk_check(const char *path)
+{
+	struct nameidata nd;
+	struct vnode *vp;
+	struct ucred *cred = curthread->td_ucred;
+	int error;
+
+	if (strncmp(path, "/dev/", 5) != 0)
+		return (SET_ERROR(EPERM));
+	/* As with geom_dev(4), no writes to disks at securelevel 2. */
+	if ((error = securelevel_ge(cred, 2)) != 0)
+		return (SET_ERROR(error));
+
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, path);
+	if ((error = namei(&nd)) != 0)
+		return (SET_ERROR(error));
+	NDFREE_PNBUF(&nd);
+	vp = nd.ni_vp;
+	if (vp->v_type != VCHR || vp->v_rdev == NULL ||
+	    strcmp(devtoname(vp->v_rdev), path + 5) != 0)
+		error = SET_ERROR(EPERM);
+	else
+		error = VOP_ACCESS(vp, VREAD | VWRITE, cred, curthread);
+	vput(vp);
+	return (error);
+}
+
+int
+zfs_jail_vdev_check(nvlist_t *nv)
+{
+	static const char *const keys[] = { ZPOOL_CONFIG_CHILDREN,
+	    ZPOOL_CONFIG_SPARES, ZPOOL_CONFIG_L2CACHE };
+	nvlist_t **child;
+	const char *type, *path;
+	uint_t c, children;
+	int error;
+
+	if (nvlist_lookup_string(nv, ZPOOL_CONFIG_TYPE, &type) != 0)
+		return (SET_ERROR(EINVAL));
+
+	if (strcmp(type, VDEV_TYPE_DISK) == 0) {
+		if (nvlist_lookup_string(nv, ZPOOL_CONFIG_PATH, &path) != 0)
+			return (SET_ERROR(EINVAL));
+		return (zfs_jail_disk_check(path));
+	}
+	if (strcmp(type, VDEV_TYPE_ROOT) != 0 &&
+	    strcmp(type, VDEV_TYPE_MIRROR) != 0 &&
+	    strcmp(type, VDEV_TYPE_RAIDZ) != 0 &&
+	    strcmp(type, VDEV_TYPE_DRAID) != 0 &&
+	    strcmp(type, VDEV_TYPE_REPLACING) != 0 &&
+	    strcmp(type, VDEV_TYPE_SPARE) != 0 &&
+	    strcmp(type, VDEV_TYPE_HOLE) != 0)
+		return (SET_ERROR(EPERM));
+
+	for (int k = 0; k < sizeof (keys) / sizeof (keys[0]); k++) {
+		if (nvlist_lookup_nvlist_array(nv, keys[k], &child,
+		    &children) != 0)
+			continue;
+		for (c = 0; c < children; c++) {
+			if ((error = zfs_jail_vdev_check(child[c])) != 0)
+				return (error);
+		}
+	}
+	return (0);
+}
+
+/*
+ * Hand a pool created by a jail with allow.zpool to that jail, as if the
+ * host had added its root dataset to zfs.dataset.
+ */
+int
+zfs_jail_pool_claim(const char *pool)
+{
+	int error;
+
+	error = zone_dataset_attach(kcred, pool,
+	    curthread->td_ucred->cr_prison->pr_id);
+	return (error == EEXIST ? 0 : error);
+}
+
+/*
+ * Drop the claim when the jail exports or destroys the pool, so that a
+ * later host pool of the same name is not visible to the jail.
+ */
+void
+zfs_jail_pool_release(const char *pool)
+{
+
+	(void) zone_dataset_detach(kcred, pool,
+	    curthread->td_ucred->cr_prison->pr_id);
+}
 
 static int
 zfs_ioc_jail(zfs_cmd_t *zc)
