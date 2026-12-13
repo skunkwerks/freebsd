@@ -207,6 +207,24 @@ SYSCTL_PROC(_dev_sbsa_wdt, OID_AUTO, clk,
     CTLTYPE_UINT | CTLFLAG_RD | CTLFLAG_MPSAFE, 0, 0,
     sbsa_wdt_sysctl_clk, "IU", "System counter frequency (Hz)");
 
+/*
+ * Interrupt flags for the WS0 interrupt.  Only INTR_TYPE_* / INTR_MPSAFE /
+ * INTR_EXCL belong in the flags word passed to bus_setup_intr().  The GTDT
+ * trigger/polarity are conveyed separately via the interrupt controller's
+ * intr_map_data (the GIC already honours ACPI/GTDT), NOT by OR-ing
+ * INTR_TRIGGER_* / INTR_POLARITY_* into flags -- those enums share the same
+ * numeric space as INTR_TYPE_TTY (bit 0, value 1), so OR-ing them into flags
+ * produced INTR_TYPE_TTY|INTR_TYPE_MISC and panicked in intr_priority() with
+ * "intr_priority: no interrupt type in flags".
+ */
+static int
+sbsa_wdt_intr_flags(uint32_t timerflags)
+{
+
+	(void)timerflags;
+	return (INTR_MPSAFE | INTR_TYPE_MISC);
+}
+
 /* Pet the watchdog: any write to the refresh frame's WRR does it. */
 static inline void
 sbsa_wdt_refresh(struct sbsa_wdt_softc *sc)
@@ -219,10 +237,16 @@ static void
 sbsa_wdt_set_timeout(struct sbsa_wdt_softc *sc, uint64_t ticks)
 {
 
-	/* WOR/WCV are 32-bit on v0, 48-bit on v1. Writing also refreshes. */
+	/*
+	 * WOR/WCV are 32-bit on v0, 48-bit on v1.  Refresh first: while WCS.EN
+	 * is set the compare value follows WOR, so raising the timeout before
+	 * refreshing could briefly make WCV earlier than the counter and fire
+	 * WS0.  Refreshing first leaves the old (shorter) timeout in force for
+	 * the duration of the write, and the write itself re-raises WCV.
+	 */
+	sbsa_wdt_refresh(sc);
 	sbsa_wdt_wr4(sc, SBSA_GWDT_WOR, (uint32_t)(ticks & 0xffffffff));
 	sbsa_wdt_wr4(sc, SBSA_GWDT_WOR + 4, (uint32_t)(ticks >> 32));
-	sbsa_wdt_refresh(sc);
 }
 
 static inline void
@@ -389,6 +413,7 @@ sbsa_wdt_attach(device_t dev)
 	ACPI_TABLE_GTDT *gtdt;
 	ACPI_GTDT_WATCHDOG *wd;
 	uint32_t iidr, ver, impl;
+	int intr_flags;
 
 	sc = device_get_softc(dev);
 	sc->sc_dev = dev;
@@ -425,6 +450,8 @@ sbsa_wdt_attach(device_t dev)
 	    (uintmax_t)wd->ControlFrameAddress,
 	    (uintmax_t)wd->RefreshFrameAddress, ver, impl, sc->sc_clk);
 
+	intr_flags = sbsa_wdt_intr_flags(wd->TimerFlags);
+
 	acpi_unmap_table(gtdt);
 
 	/* Optional WS0 interrupt: panic instead of a silent hardware reset. */
@@ -432,9 +459,8 @@ sbsa_wdt_attach(device_t dev)
 	sc->sc_irq_res = bus_alloc_resource_any(dev, SYS_RES_IRQ,
 	    &sc->sc_irq_rid, RF_ACTIVE);
 	if (sc->sc_irq_res != NULL) {
-		if (bus_setup_intr(dev, sc->sc_irq_res,
-		    INTR_MPSAFE | INTR_TYPE_MISC, sbsa_wdt_filter, NULL, sc,
-		    &sc->sc_intr_cookie) != 0) {
+		if (bus_setup_intr(dev, sc->sc_irq_res, intr_flags,
+		    sbsa_wdt_filter, NULL, sc, &sc->sc_intr_cookie) != 0) {
 			device_printf(dev, "cannot set up WS0 interrupt\n");
 			bus_release_resource(dev, SYS_RES_IRQ, sc->sc_irq_rid,
 			    sc->sc_irq_res);

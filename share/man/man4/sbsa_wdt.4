@@ -47,6 +47,17 @@ driver provides
 support for the ARM Server Base System Architecture (SBSA) Generic Watchdog.
 The watchdog is described by the ACPI GTDT table, from which the driver obtains
 the control and refresh frame addresses and the WS0 interrupt.
+The GTDT watchdog timer flags are honoured: the interrupt is configured with the
+trigger mode and polarity the firmware specifies, rather than assuming the
+level-sensitive, active-high wiring that the SBSA binding prescribes.
+The driver accepts configuration requests through the kernel
+.Xr watchdog 4
+event interface rather than through a character device of its own, so the
+watchdog is controlled with
+.Xr watchdog 8
+and
+.Xr watchdogd 8 ; there is no
+.Pa /dev/sbsa_wdt .
 .Pp
 The SBSA Generic Watchdog implements two stages.
 The first stage raises the WS0 interrupt when the counter reaches the timeout;
@@ -74,6 +85,9 @@ The following variables are available under
 .It Va dev.sbsa_wdt.panic_first
 When set to a non-zero value (the default), panic on the WS0 pre-timeout
 interrupt rather than allowing the second-stage hardware reset.
+This has no effect while the watchdog is disarmed: closing the last consumer
+of the watchdog facility disables the hardware watchdog, so the WS0 interrupt
+is never asserted.
 .It Va dev.sbsa_wdt.debug
 When set to a non-zero value, enable debugging output, including the timeout
 programmed each time the watchdog is refreshed.
@@ -108,5 +122,13 @@ driver first appeared in
 Development was sponsored by the
 .An FreeBSD Foundation .
 .Sh BUGS
+The WS0 interrupt configuration taken from the GTDT has not been validated
+against real hardware; the trigger mode and polarity are passed to the
+interrupt layer, but no platform that exercises a non-default combination is
+known to have been tested.
 The driver assumes the version 1 (48-bit) Watchdog Offset register layout.
 Version 0 hardware, which uses a 32-bit register, is not yet handled.
+The two-stage behaviour cannot be observed by simply stopping the watchdog
+daemon: disabling the watchdog also clears the enable bit, so the
+.Va dev.sbsa_wdt.panic_first
+panic path requires the watchdog to remain armed and only stop being fed.
