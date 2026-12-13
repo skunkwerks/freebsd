@@ -45,6 +45,7 @@ LUASRC?=	${SRCTOP}/contrib/lua/src
 .PATH: ${LUASRC}
 
 PROG=	flua
+MAN=	flua.1 lposix.3lua
 
 CWARNFLAGS.gcc+=	-Wno-format-nonliteral
 
