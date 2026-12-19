@@ -152,6 +152,8 @@ linprocfs_domeminfo(PFS_FILL_ARGS)
 	unsigned long memfree;		/* free memory in bytes */
 	unsigned long cached;		/* page cache */
 	unsigned long buffers;		/* buffer cache */
+	unsigned long available;	/* free without swapping */
+	uint64_t arc, arc_min;		/* ZFS ARC size and floor */
 	unsigned long long swaptotal;	/* total swap space in bytes */
 	unsigned long long swapused;	/* used swap space in bytes */
 	unsigned long long swapfree;	/* free swap space in bytes */
@@ -179,14 +181,35 @@ linprocfs_domeminfo(PFS_FILL_ARGS)
 	if (error != 0)
 		buffers = 0;
 
+	/*
+	 * Memory that can be handed out without swapping: free pages,
+	 * inactive pages, and the part of the ZFS ARC above its floor.
+	 * Linux programs size their allocations from this.
+	 */
+	available = memfree + (unsigned long)vm_inactive_count() * PAGE_SIZE;
+	sz = sizeof(arc);
+	if (kernel_sysctlbyname(curthread, "kstat.zfs.misc.arcstats.size",
+	    &arc, &sz, NULL, 0, 0, 0) == 0) {
+		sz = sizeof(arc_min);
+		if (kernel_sysctlbyname(curthread,
+		    "kstat.zfs.misc.arcstats.c_min", &arc_min, &sz, NULL, 0, 0,
+		    0) != 0)
+			arc_min = 0;
+		if (arc > arc_min)
+			available += arc - arc_min;
+	}
+	if (available > memtotal)
+		available = memtotal;
+
 	sbuf_printf(sb,
 	    "MemTotal: %9lu kB\n"
 	    "MemFree:  %9lu kB\n"
+	    "MemAvailable: %9lu kB\n"
 	    "Buffers:  %9lu kB\n"
 	    "Cached:   %9lu kB\n"
 	    "SwapTotal:%9llu kB\n"
 	    "SwapFree: %9llu kB\n",
-	    B2K(memtotal), B2K(memfree), B2K(buffers),
+	    B2K(memtotal), B2K(memfree), B2K(available), B2K(buffers),
 	    B2K(cached), B2K(swaptotal), B2K(swapfree));
 
 	return (0);
