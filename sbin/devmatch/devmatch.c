@@ -276,10 +276,31 @@ pnpval_as_str(const char *val, const char *pnpinfo)
 	return retval;
 }
 
+/*
+ * Report whether the driver named by a MODULE_VERSION entry is already
+ * present in the running kernel, either statically linked or as a module.
+ * A driver attached to bus "pci" registers under "pci/<driver>"; drivers
+ * without a bus register under "<driver>" alone.  Check both so that a
+ * .ko whose driver is already satisfied is not emitted for loading.
+ */
+static bool
+driver_loaded(const char *bus, const char *driver)
+{
+	char name[MAXMODNAME + 1];
+
+	if (bus != NULL && bus[0] != '\0') {
+		snprintf(name, sizeof(name), "%s/%s", bus, driver);
+		if (modfind(name) >= 0)
+			return (true);
+	}
+	return (modfind(driver) >= 0);
+}
+
 static void
 search_hints(const char *bus, const char *dev, const char *pnpinfo)
 {
 	char val1[256], val2[256];
+	char lastdriver[256];
 	int ival, len, ents, i, notme, mask, bit, v, found;
 	void *ptr, *walker;
 	char *lastmod = NULL, *cp;
@@ -288,6 +309,7 @@ search_hints(const char *bus, const char *dev, const char *pnpinfo)
 	walker = hints;
 	getint(&walker);
 	found = 0;
+	lastdriver[0] = '\0';
 	if (verbose_flag)
 		printf("Searching bus %s dev %s for pnpinfo %s\n",
 		    bus, dev, pnpinfo);
@@ -300,6 +322,7 @@ search_hints(const char *bus, const char *dev, const char *pnpinfo)
 			getstr(&ptr, val1);
 			ival = getint(&ptr);
 			getstr(&ptr, val2);
+			strlcpy(lastdriver, val1, sizeof(lastdriver));
 			if (dump_flag || verbose_flag)
 				printf("Version: if %s.%d kmod %s\n", val1, ival, val2);
 			break;
@@ -443,6 +466,18 @@ search_hints(const char *bus, const char *dev, const char *pnpinfo)
 				if (dump_flag)
 					printf("\n");
 				else if (!notme) {
+					/*
+					 * Skip modules whose driver is already present in the
+					 * running kernel (statically linked or otherwise), so
+					 * the caller does not retry kldload(8) in a loop.
+					 */
+					if (lastdriver[0] != '\0' &&
+					    driver_loaded(bus, lastdriver)) {
+						if (verbose_flag)
+							printf("Driver %s already loaded; skipping %s\n",
+							    lastdriver, lastmod);
+						break;
+					}
 					if (!unbound_flag) {
 						if (all_flag)
 							printf("%s: %s\n", *dev ? dev : "unattached", lastmod);
