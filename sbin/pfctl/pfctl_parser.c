@@ -1885,7 +1885,7 @@ host(const char *s, int opts)
 {
 	struct node_host	*h = NULL;
 	int			 mask = -1;
-	char			*p, *ps;
+	char			*p, *ps = NULL;
 	const char		*errstr;
 
 	if ((p = strchr(s, '/')) != NULL) {

@@ -1205,6 +1205,42 @@ toggle_counters_cleanup()
 	pft_cleanup
 }
 
+atf_test_case "invalid_netmask" "cleanup"
+invalid_netmask_head()
+{
+	atf_set descr 'Test that pfctl -T rejects an invalid netmask without crashing'
+	atf_set require.user root
+}
+
+invalid_netmask_body()
+{
+	pft_init
+
+	vnet_mkjail alcatraz
+	jexec alcatraz pfctl -t foo -T add 192.0.2.1
+
+	for cmd in add delete test; do
+		atf_check -s not-exit:0 -e match:"netmask is invalid: /abc" \
+		    jexec alcatraz pfctl -t foo -T ${cmd} 192.0.2.2/abc
+		atf_check -s not-exit:0 -e match:"netmask is too large: /129" \
+		    jexec alcatraz pfctl -t foo -T ${cmd} 192.0.2.2/129
+		# blocklistd-helper given its arguments out of order
+		atf_check -s not-exit:0 \
+		    -e match:"netmask is invalid: /216.180.178.60" \
+		    jexec alcatraz pfctl -t foo -T ${cmd} 2200/216.180.178.60
+	done
+
+	# The table is unchanged
+	atf_check -s exit:0 -e ignore -o match:"192.0.2.1" \
+	    -o not-match:"192.0.2.2" \
+	    jexec alcatraz pfctl -t foo -T show
+}
+
+invalid_netmask_cleanup()
+{
+	pft_cleanup
+}
+
 atf_init_test_cases()
 {
 	atf_add_test_case "v4_counters"
@@ -1234,4 +1270,5 @@ atf_init_test_cases()
 	atf_add_test_case "test_verbose"
 	atf_add_test_case "show_no_counters"
 	atf_add_test_case "toggle_counters"
+	atf_add_test_case "invalid_netmask"
 }
