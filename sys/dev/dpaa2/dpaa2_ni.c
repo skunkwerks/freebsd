@@ -653,7 +653,12 @@ dpaa2_ni_attach(device_t dev)
 	}
 
 	ether_ifattach(sc->ifp, sc->mac.addr);
-	callout_init(&sc->mii_callout, 0);
+	/*
+	 * mii_tick() must not race mii_pollstat() from the media status
+	 * ioctl: both rewrite mii_media_status, and a torn read makes miibus
+	 * report a link down that is never followed by a link up.
+	 */
+	callout_init_mtx(&sc->mii_callout, &sc->lock, 0);
 	callout_init(&sc->statchg_callout, 0);
 
 	return (0);
@@ -2372,13 +2377,15 @@ dpaa2_ni_media_tick(void *arg)
 {
 	struct dpaa2_ni_softc *sc = (struct dpaa2_ni_softc *) arg;
 
+	DPNI_LOCK_ASSERT(sc);
+
 	/* Check for media type change */
 	if (sc->mii) {
 		mii_tick(sc->mii);
 		if (sc->media_status != sc->mii->mii_media.ifm_media) {
 			printf("%s: media type changed (ifm_media=%x)\n",
 			    __func__, sc->mii->mii_media.ifm_media);
-			dpaa2_ni_media_change(sc->ifp);
+			dpaa2_ni_media_change_locked(sc);
 		}
 	}
 
