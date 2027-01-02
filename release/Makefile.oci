@@ -23,7 +23,7 @@ OCI_DEPS_toolchain=container-image-notoolchain.txz
 
 .for _IMG in ${OCI_IMAGES}
 OCI_TARGETS+= container-image-${_IMG}.txz
-container-image-${_IMG}.txz: ${OCI_DEPS_${_IMG}}
+container-image-${_IMG}.txz: pkgbase-repo-dir ${OCI_DEPS_${_IMG}}
 	# Adjust PATH so that we run pwd_mkdb from the bootstrap tools
 	env PATH=${OBJTOP}/tmp/legacy/bin:${PATH:Q} \
 	sh ${.CURDIR}/scripts/make-oci-image.sh ${.CURDIR} ${REVISION} ${BRANCH} ${TARGET_ARCH} ${_IMG} container-image-${_IMG}.txz

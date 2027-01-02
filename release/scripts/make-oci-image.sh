@@ -19,21 +19,6 @@ echo "Building OCI freebsd${major}-${image} image for ${abi}"
 
 . ${curdir}/tools/oci-image-${image}.conf
 
-init_repo() {
-	local workdir=$1; shift
-	local abi=$1; shift
-	local srcdir=$(realpath ${curdir}/..)
-
-	mkdir -p ${workdir}/repos
-	cat > ${workdir}/repos/base.conf <<EOF
-FreeBSD-base: {
-  url: "file:///usr/obj${srcdir}/repo/${abi}/latest"
-  signature_type: "none"
-  fingerprints: "none"
-}
-EOF
-}
-
 # Install packages using pkg(8) into a container with rootfs at $3
 install_packages() {
 	local abi=$1; shift
@@ -54,7 +39,7 @@ install_packages() {
 	# We install the packages and then remove repository metadata (keeping the
 	# metadata for what was installed). This trims more than 40Mb from the
 	# resulting image.
-	env IGNORE_OSVERSION=yes ABI=${abi} pkg --rootdir ${rootdir} --repo-conf-dir ${workdir}/repos \
+	env IGNORE_OSVERSION=yes ABI=${abi} pkg --rootdir ${rootdir} --repo-conf-dir ${PWD}/pkgbase-repo-dir \
 		install -yq -g "$@" || exit $?
 	rm -rf ${rootdir}/var/db/pkg/repos
 }
@@ -144,7 +129,6 @@ commit_container() {
 # ${.OBJDIR}. We can assume that make has set our working directory to
 # ${.OBJDIR}.
 workdir=${PWD}/container-image-${image}
-init_repo ${workdir} ${abi}
 
 if [ -n "${OCI_BASE_IMAGE}" ]; then
 	base_workdir=${PWD}/container-image-${OCI_BASE_IMAGE}
